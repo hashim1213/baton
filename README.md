@@ -37,11 +37,17 @@ On Linux and in cloud sandboxes, use a synced folder with `baton watch`.
 
 ## Share it
 
-Run the hub somewhere both sides can reach, behind HTTPS (a reverse proxy or tunnel):
+The hub has to be somewhere both sides can reach. To host it on Azure (about US$16 a month, needs the Azure CLI signed in):
 
 ```sh
-BATON_ADMIN_TOKEN=<long random secret> baton serve --host 0.0.0.0           # on the server
-BATON_ADMIN_TOKEN=<same secret> baton init --hub https://hub.example.com   # on your laptop
+deploy/azure.sh create     # prints the hub's address; the admin token is saved in ~/.baton/azure-admin-token
+deploy/azure.sh update     # later, to send new commits to it
+```
+
+Or run it on any server behind HTTPS: `BATON_ADMIN_TOKEN=<long random secret> baton serve`. There are no automatic backups either way.
+
+```sh
+BATON_ADMIN_TOKEN=$(cat ~/.baton/azure-admin-token) baton init --hub https://<address>   # create a workspace on it
 baton invite acme --paths src/api,docs                                    # access to just those paths
 baton join "https://hub.example.com#<token>"                              # what acme runs
 ```
