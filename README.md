@@ -42,15 +42,19 @@ The hub has to be somewhere both sides can reach. To host it on Azure (about US$
 ```sh
 deploy/azure.sh create     # prints the hub's address; the admin token is saved in ~/.baton/azure-admin-token
 deploy/azure.sh update     # later, to send new commits to it
+deploy/azure-backup.sh setup                # daily backups, kept for 14 days
+deploy/azure-backup.sh list                 # and: now, restore SNAPSHOT
 ```
 
-Or run it on any server behind HTTPS: `BATON_ADMIN_TOKEN=<long random secret> baton serve`. There are no automatic backups either way.
+Or run it on any server behind HTTPS: `BATON_ADMIN_TOKEN=<long random secret> baton serve`. That way, backups are up to you.
 
 ```sh
 BATON_ADMIN_TOKEN=$(cat ~/.baton/azure-admin-token) baton init --hub https://<address>   # create a workspace on it
 baton invite acme --paths src/api,docs                                    # access to just those paths
 baton join "https://hub.example.com#<token>"                              # what acme runs
 ```
+
+Restoring puts the whole hub back to that moment, for every workspace, so later changes are lost from it. Backups are in the same Azure region as the server. `az group delete --name baton-rg` removes the server and its data but not the backups, which are in `baton-backup-rg`; Azure keeps deleted backups for 14 more days.
 
 A workspace created without `--hub` lives in `~/.baton/hub.db`. It can't be moved to a remote hub yet.
 To keep files flowing without waiting for an agent to sync, run `baton watch`. Changes on either side usually arrive in about a second.
