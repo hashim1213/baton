@@ -1,19 +1,24 @@
-// HTTP front for a Store: POST /v1/<operation>, bearer token, JSON in and out.
+// HTTP front for a Store: POST /v1/<operation>, bearer token, JSON in and out. Chunks travel as raw bytes.
 import { createServer } from 'node:http'
 import { timingSafeEqual } from 'node:crypto'
-import { HubError, sha256 } from './store.js'
+import { sha256 } from './content.js'
+import { HubError } from './store.js'
 
 const MAX_BODY = 32 * 1024 * 1024
 
-async function readJson(req) {
+async function readBody(req) {
   const chunks = []
   let size = 0
   for await (const chunk of req) {
     if ((size += chunk.length) > MAX_BODY) throw new HubError('Request too large', 413)
     chunks.push(chunk)
   }
+  return Buffer.concat(chunks)
+}
+
+async function readJson(req) {
   let body
-  try { body = JSON.parse(Buffer.concat(chunks).toString() || '{}') } catch { throw new HubError('Invalid JSON') }
+  try { body = JSON.parse((await readBody(req)).toString() || '{}') } catch { throw new HubError('Invalid JSON') }
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HubError('Expected a JSON object')
   return body
 }
@@ -37,7 +42,13 @@ export function createHub(store, { adminToken } = {}) {
       }
       const agent = req.headers['x-baton-agent']
       store.authenticate(token, agent) // before buffering the body
-      send(200, store.call(token, agent, op, await readJson(req)))
+      const args = op === 'putChunk' ? { data: await readBody(req) } : await readJson(req)
+      const gone = new AbortController()
+      res.on('close', () => gone.abort())
+      const result = await store.call(token, agent, op, args, gone.signal)
+      if (!Buffer.isBuffer(result)) return send(200, result)
+      res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': result.length, 'cache-control': 'no-store' })
+      res.end(result)
     } catch (error) {
       if (!(error instanceof HubError)) console.error(error)
       send(error instanceof HubError ? error.status : 500, { error: error instanceof HubError ? error.message : 'Internal error' })

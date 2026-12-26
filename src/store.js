@@ -1,16 +1,18 @@
 // The hub: versioned files, claims, handoffs and activity, in one SQLite database.
 // Used in-process for local workspaces and behind HTTP (server.js) for shared ones.
 import { DatabaseSync } from 'node:sqlite'
-import { createHash, randomBytes } from 'node:crypto'
-import { mkdirSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { randomBytes } from 'node:crypto'
+import { EventEmitter } from 'node:events'
+import * as fs from 'node:fs'
+import { dirname, join } from 'node:path'
+import { CHUNK, contentHash, sha256 } from './content.js'
 import { isSyncable, isInstruction, inScope, overlaps, cleanDir } from './paths.js'
 
-export const MAX_FILE = 10 * 1024 * 1024
+export const MAX_FILE = 20 * 1024 ** 3
+const MIN_FREE_DISK = 1024 ** 3, UPLOAD_LIFE = 24 * 3600_000
 const MAX_CHAT = 6_000_000, MINUTE = 60_000
 const MESSAGE_LIFE = 14 * 24 * 60 * MINUTE, GONE_AFTER = 10 * MINUTE
 const SEND_LIMIT = 30 // per agent per 10 minutes, so two agents can't chat forever
-export const sha256 = data => createHash('sha256').update(data).digest('hex')
 
 export class HubError extends Error {
   constructor(message, status = 400) { super(message); this.status = status }
@@ -19,8 +21,12 @@ export class HubError extends Error {
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS workspaces(id TEXT PRIMARY KEY, name TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS members(ws TEXT, name TEXT, token_hash TEXT UNIQUE, role TEXT NOT NULL, scope TEXT, instructions INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(ws, name));
-CREATE TABLE IF NOT EXISTS blobs(hash TEXT PRIMARY KEY, data BLOB NOT NULL);
--- id = sha256 of the content, plus "x" if executable; NULL = deleted.
+-- Chunk data lives in files under objects/, next to the database.
+CREATE TABLE IF NOT EXISTS contents(hash TEXT PRIMARY KEY, size INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS content_chunks(hash TEXT, idx INTEGER, chunk TEXT, PRIMARY KEY(hash, idx)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS content_chunks_chunk ON content_chunks(chunk);
+CREATE TABLE IF NOT EXISTS uploads(ws TEXT, member TEXT, chunk TEXT, size INTEGER, at INTEGER, PRIMARY KEY(ws, member, chunk));
+-- id = content hash (see content.js), plus "x" if executable; NULL = deleted.
 CREATE TABLE IF NOT EXISTS files(ws TEXT, path TEXT, version INTEGER, id TEXT, seq INTEGER, actor TEXT, at INTEGER, PRIMARY KEY(ws, path));
 CREATE INDEX IF NOT EXISTS files_seq ON files(ws, seq);
 CREATE TABLE IF NOT EXISTS versions(ws TEXT, path TEXT, version INTEGER, id TEXT, seq INTEGER, actor TEXT, at INTEGER, PRIMARY KEY(ws, path, version));
@@ -48,7 +54,9 @@ const memberName = name => {
 
 export class Store {
   constructor(file) {
-    mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+    this.objects = join(dirname(file), 'objects')
+    fs.mkdirSync(this.objects, { recursive: true, mode: 0o700 })
+    this.changed = new EventEmitter().setMaxListeners(0)
     this.db = new DatabaseSync(file)
     this.db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;')
     this.db.exec(SCHEMA)
@@ -85,13 +93,13 @@ export class Store {
   }
 
   /** Single entry point for local and HTTP callers, so permissions are checked in one place. */
-  call(token, agent, op, args = {}) {
+  call(token, agent, op, args = {}, signal) {
     const need = Object.hasOwn(OPS, op) && OPS[op]
     if (!need) throw new HubError(`Unknown operation: ${op}`, 404)
     const ctx = this.authenticate(token, agent)
     if (need === 'write' && ctx.role === 'reader') throw new HubError('This token is read-only', 403)
     if (need === 'owner' && ctx.role !== 'owner') throw new HubError('Only the workspace owner can do that', 403)
-    return this[op](ctx, args)
+    return this[op](ctx, args, signal)
   }
 
   event(ctx, kind, path, detail) {
@@ -129,33 +137,74 @@ export class Store {
 
   /** Latest state of every visible file changed after `since`. */
   changes(ctx, { since = 0 }) {
-    const files = this.all('SELECT path, version, id, actor, at FROM files WHERE ws = ? AND seq > ? ORDER BY path', ctx.ws, since)
+    const files = this.all(`SELECT path, version, id, size, actor, at FROM files LEFT JOIN contents ON contents.hash = substr(id, 1, 64)
+      WHERE ws = ? AND seq > ? ORDER BY path`, ctx.ws, since)
     return { seq: this.seq(ctx), files: files.filter(f => inScope(f.path, ctx.scope)) }
   }
 
-  // Addressed by path + version, never by hash: a hash would let a scoped member probe files outside its scope.
-  read(ctx, { path, version }) {
-    if (!inScope(path, ctx.scope)) throw new HubError(`Outside your access: ${path}`, 403)
-    const row = this.get('SELECT id FROM versions WHERE ws = ? AND path = ? AND version = ?', ctx.ws, path, version)
-    if (!row?.id) throw new HubError(`No content for ${path} at version ${version}`, 404)
-    const { data } = this.get('SELECT data FROM blobs WHERE hash = ?', row.id.slice(0, 64))
-    return { id: row.id, content: Buffer.from(data).toString('base64') }
+  objectFile(chunk) { return join(this.objects, chunk.slice(0, 2), chunk) }
+  putObject(chunk, data) {
+    const file = this.objectFile(chunk)
+    if (fs.existsSync(file)) return
+    const { bavail, bsize } = fs.statfsSync(this.objects)
+    if (bavail * bsize - data.length < MIN_FREE_DISK) throw new HubError('The hub is out of disk space', 507)
+    fs.mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+    const tmp = `${file}.${randomBytes(4).toString('hex')}.tmp`
+    fs.writeFileSync(tmp, data, { mode: 0o600, flush: true })
+    fs.renameSync(tmp, file)
   }
 
-  /** All-or-nothing compare-and-swap. Any stale base rejects the whole batch. */
+  /** Stores one chunk of a large file ahead of the commit that uses it. */
+  putChunk(ctx, { data }) {
+    if (!Buffer.isBuffer(data) || data.length > CHUNK) throw new HubError('A chunk can be at most 4 MB', 413)
+    const chunk = sha256(data)
+    this.putObject(chunk, data)
+    this.run('INSERT OR REPLACE INTO uploads VALUES(?, ?, ?, ?, ?)', ctx.ws, ctx.member, chunk, data.length, Date.now())
+    return { chunk }
+  }
+
+  // Addressed by path + version, never by hash: a hash would let a scoped member probe files outside its scope.
+  version(ctx, path, version) {
+    if (!inScope(path, ctx.scope)) throw new HubError(`Outside your access: ${path}`, 403)
+    const row = this.get('SELECT id FROM versions WHERE ws = ? AND path = ? AND version = ?', ctx.ws, path, Number(version))
+    if (!row?.id) throw new HubError(`No content for ${path} at version ${version}`, 404)
+    const hash = row.id.slice(0, 64)
+    return { id: row.id, size: this.get('SELECT size FROM contents WHERE hash = ?', hash).size, chunks: this.chunksOf(hash) }
+  }
+  chunksOf(hash) { return this.all('SELECT chunk FROM content_chunks WHERE hash = ? ORDER BY idx', hash).map(c => c.chunk) }
+  stat(ctx, { path, version }) { return this.version(ctx, path, version) }
+  /** One 4 MB chunk of a file, as raw bytes. */
+  readChunk(ctx, { path, version, index = 0 }) {
+    const chunk = this.version(ctx, path, version).chunks[Number(index)]
+    if (!chunk) throw new HubError('No such chunk', 404)
+    return fs.readFileSync(this.objectFile(chunk))
+  }
+
+  /**
+   * All-or-nothing compare-and-swap. Any stale base rejects the whole batch. Each change is one of
+   *   { path, base, content }           small file, base64
+   *   { path, base, size, chunks }      large file, chunks sent earlier with putChunk or already in `reuse` { path, version }
+   *   { path, base, copy: { path, version } }   same content as another file: a rename, with a deletion of the original
+   *   { path, base, content: null }     deletion
+   */
   commit(ctx, { changes }) {
     if (!Array.isArray(changes) || !changes.length) throw new HubError('changes is required')
-    const prepared = changes.map(({ path, base, content, executable }) => {
+    if (new Set(changes.map(c => c?.path)).size !== changes.length) throw new HubError('A path can only appear once per commit')
+    const prepared = changes.map(({ path, base, content, executable, size, chunks, reuse, copy }) => {
       if (!isSyncable(path)) throw new HubError(`This path can't be shared: ${path}`)
       if (!inScope(path, ctx.scope)) throw new HubError(`Outside your access: ${path}`, 403)
       if (isInstruction(path) && !ctx.instructions) throw new HubError(`Only the owner can change agent instructions: ${path}`, 403)
+      const done = (size, chunks) => ({ path, base, size, chunks, id: contentHash(size, chunks) + (executable ? 'x' : '') })
+      if (copy) { const c = this.version(ctx, copy.path, copy.version); return done(c.size, c.chunks) }
+      if (chunks) return done(size, this.checkChunks(ctx, path, size, chunks, reuse))
       if (content == null) return { path, base, id: null }
       const data = Buffer.from(content, 'base64')
-      if (data.length > MAX_FILE) throw new HubError(`File is over 10 MB: ${path}`, 413)
-      const hash = sha256(data)
-      return { path, base, data, hash, id: hash + (executable ? 'x' : '') }
+      if (data.length > CHUNK) throw new HubError(`Send files over 4 MB in chunks: ${path}`, 413)
+      const chunk = sha256(data)
+      this.putObject(chunk, data)
+      return done(data.length, [chunk])
     })
-    return this.tx(() => {
+    const result = this.tx(() => {
       const current = path => this.get('SELECT version FROM files WHERE ws = ? AND path = ?', ctx.ws, path)?.version ?? 0
       const conflicts = prepared.filter(c => current(c.path) !== c.base).map(c => c.path)
       if (conflicts.length) return { conflicts }
@@ -163,14 +212,60 @@ export class Store {
       this.run('UPDATE workspaces SET seq = ? WHERE id = ?', seq, ctx.ws)
       const versions = {}
       for (const c of prepared) {
-        const version = c.base + 1
-        if (c.data) this.run('INSERT OR IGNORE INTO blobs VALUES(?, ?)', c.hash, c.data)
+        const version = c.base + 1, hash = c.id?.slice(0, 64)
+        if (hash && this.run('INSERT OR IGNORE INTO contents VALUES(?, ?)', hash, c.size).changes)
+          c.chunks.forEach((chunk, i) => this.run('INSERT INTO content_chunks VALUES(?, ?, ?)', hash, i, chunk))
         this.run('INSERT INTO versions VALUES(?, ?, ?, ?, ?, ?, ?)', ctx.ws, c.path, version, c.id, seq, ctx.actor, at)
         this.run('INSERT OR REPLACE INTO files VALUES(?, ?, ?, ?, ?, ?, ?)', ctx.ws, c.path, version, c.id, seq, ctx.actor, at)
         this.event(ctx, c.id ? (c.base ? 'edited' : 'added') : 'deleted', c.path, `v${version}`)
         versions[c.path] = version
       }
-      return { seq, versions }
+      return { seq, at, versions }
+    })
+    if (result.seq) this.changed.emit(ctx.ws)
+    return result
+  }
+
+  /** Naming a chunk must not be a way to read it: it has to be the caller's own upload, or in a file they can already see. */
+  checkChunks(ctx, path, size, chunks, reuse) {
+    const count = Math.max(1, Math.ceil(size / CHUNK))
+    if (!Number.isSafeInteger(size) || size < 0 || !Array.isArray(chunks) || chunks.length !== count) throw new HubError(`Chunks don't match the size of ${path}`)
+    if (size > MAX_FILE) throw new HubError(`File is over ${MAX_FILE / 1024 ** 3} GB: ${path}`, 413)
+    const old = reuse ? this.version(ctx, reuse.path, reuse.version) : null
+    const known = new Map(old?.chunks.map((c, i) => [c, i === old.chunks.length - 1 ? old.size - i * CHUNK : CHUNK]))
+    chunks.forEach((chunk, i) => {
+      const have = this.get('SELECT size FROM uploads WHERE ws = ? AND member = ? AND chunk = ?', ctx.ws, ctx.member, String(chunk))?.size ?? known.get(chunk)
+      if (have === undefined) throw new HubError(`Missing chunk ${i} of ${path}`, 409)
+      if (have !== (i === count - 1 ? size - i * CHUNK : CHUNK)) throw new HubError(`Chunk ${i} of ${path} has the wrong size`)
+    })
+    return chunks
+  }
+
+  /** Removes chunks that were uploaded but never used. */
+  collectGarbage() {
+    this.tx(() => {
+      const old = this.all('SELECT DISTINCT chunk FROM uploads WHERE at < ?', Date.now() - UPLOAD_LIFE)
+      this.run('DELETE FROM uploads WHERE at < ?', Date.now() - UPLOAD_LIFE)
+      for (const { chunk } of old) {
+        if (!this.get('SELECT 1 FROM content_chunks WHERE chunk = ? UNION ALL SELECT 1 FROM uploads WHERE chunk = ?', chunk, chunk)) fs.rmSync(this.objectFile(chunk), { force: true })
+      }
+    })
+  }
+
+  /** Resolves as soon as the workspace moves past `since`, or after `seconds`. */
+  watch(ctx, { since = 0, seconds = 25 }, signal) {
+    return new Promise(resolve => {
+      const finish = () => {
+        clearTimeout(timer); clearInterval(poll)
+        this.changed.off(ctx.ws, check); signal?.removeEventListener('abort', finish)
+        resolve({ seq: signal?.aborted ? since : this.seq(ctx) })
+      }
+      const check = () => { if (this.seq(ctx) > since) finish() }
+      const timer = setTimeout(finish, Math.min(Math.max(Number(seconds) || 25, 1), 25) * 1000)
+      const poll = setInterval(check, 1000) // another process may share this database
+      this.changed.on(ctx.ws, check)
+      signal?.addEventListener('abort', finish)
+      check()
     })
   }
 
@@ -369,8 +464,8 @@ export class Store {
 }
 
 const OPS = {
-  whoami: 'read', changes: 'read', read: 'read', history: 'read', claims: 'read', handoffs: 'read', activity: 'read',
+  whoami: 'read', changes: 'read', stat: 'read', readChunk: 'read', watch: 'read', history: 'read', claims: 'read', handoffs: 'read', activity: 'read',
   chat: 'read', inbox: 'read', agents: 'read', send: 'write', removeChat: 'write',
-  commit: 'write', claim: 'write', release: 'write', handoff: 'write', pickup: 'write', complete: 'write',
+  commit: 'write', putChunk: 'write', claim: 'write', release: 'write', handoff: 'write', pickup: 'write', complete: 'write',
   invite: 'owner', revoke: 'owner', members: 'owner',
 }

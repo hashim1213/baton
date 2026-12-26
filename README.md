@@ -28,7 +28,7 @@ baton join "https://hub.example.com#<token>"                              # what
 ```
 
 A workspace created without `--hub` lives in `~/.baton/hub.db`. It can't be moved to a remote hub yet.
-To keep files flowing without waiting for an agent to sync, run `baton watch`.
+To keep files flowing without waiting for an agent to sync, run `baton watch`. Changes on either side usually arrive in about a second.
 
 ## How it behaves
 

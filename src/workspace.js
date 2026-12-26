@@ -2,31 +2,36 @@
 import { execFileSync, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import * as fs from 'node:fs'
-import { homedir, tmpdir } from 'node:os'
+import { homedir } from 'node:os'
 import { dirname, join, parse, resolve } from 'node:path'
-import { Store, HubError, MAX_FILE, sha256 } from './store.js'
+import { CHUNK, contentHash, hashFile, sha256 } from './content.js'
+import { Store, HubError } from './store.js'
 import { isSyncable, isInstruction, inScope } from './paths.js'
 
 const BATCH_BYTES = 8 * 1024 * 1024, BATCH_FILES = 500, HOLD_DELETES_OVER = 20
+export const MAX_SYNC_FILE = 2 * 1024 ** 3 // larger files belong on a mounted drive, which doesn't copy them
+const INLINE = 1024 * 1024, MAX_MERGE = 4 * 1024 * 1024
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 export const localHubFile = () => join(process.env.BATON_HOME || join(homedir(), '.baton'), 'hub.db')
 
 export function connect({ hub, token }, agent) {
   if (hub === 'local') {
     const store = new Store(localHubFile())
-    return async (op, args) => store.call(token, agent, op, args)
+    return async (op, args, signal) => store.call(token, agent, op, args, signal)
   }
-  return (op, args) => post(hub, token, op, args, agent)
+  return (op, args, signal) => post(hub, token, op, args, agent, signal)
 }
 
-export async function post(hub, token, op, args = {}, agent = 'cli') {
+export async function post(hub, token, op, args = {}, agent = 'cli', signal) {
+  const raw = Buffer.isBuffer(args.data), timeout = AbortSignal.timeout(120_000)
   let res
   try {
     res = await fetch(`${hub}/v1/${op}`, {
-      method: 'POST', body: JSON.stringify(args), signal: AbortSignal.timeout(60_000), redirect: 'error',
-      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'x-baton-agent': agent },
+      method: 'POST', body: raw ? args.data : JSON.stringify(args), signal: signal ? AbortSignal.any([signal, timeout]) : timeout, redirect: 'error',
+      headers: { authorization: `Bearer ${token}`, 'content-type': raw ? 'application/octet-stream' : 'application/json', 'x-baton-agent': agent },
     })
   } catch (error) { throw new HubError(`Can't reach the hub at ${hub} (${error.cause?.code || error.message})`, 503) }
+  if (res.ok && res.headers.get('content-type') === 'application/octet-stream') return Buffer.from(await res.arrayBuffer())
   const body = await res.json().catch(() => ({}))
   if (!res.ok) throw new HubError(body.error || `Hub returned ${res.status}`, res.status)
   return body
@@ -39,8 +44,9 @@ export function findRoot(start = process.cwd()) {
   }
 }
 
+const tmpName = dir => join(dir, `.baton-tmp-${randomBytes(4).toString('hex')}`)
 function writeAtomic(file, data, mode = 0o644) {
-  const tmp = join(dirname(file), `.baton-tmp-${randomBytes(4).toString('hex')}`)
+  const tmp = tmpName(dirname(file))
   try { fs.writeFileSync(tmp, data, { mode, flag: 'wx' }); fs.renameSync(tmp, file) }
   catch (error) { fs.rmSync(tmp, { force: true }); throw error }
 }
@@ -83,7 +89,8 @@ export class Workspace {
     try { stat = fs.lstatSync(file, { throwIfNoEntry: false }) } catch (e) { if (e.code === 'ENOTDIR') return null; throw e }
     if (!stat) return null
     if (!stat.isFile()) return undefined
-    return sha256(fs.readFileSync(file)) + (stat.mode & 0o100 ? 'x' : '')
+    const fd = fs.openSync(file, 'r')
+    try { return hashFile(fd).hash + (stat.mode & 0o100 ? 'x' : '') } finally { fs.closeSync(fd) }
   }
 
   /** Git does the listing (against an empty private index), so .gitignore rules behave exactly as in git. */
@@ -104,7 +111,7 @@ export class Workspace {
       try { stat = fs.lstatSync(this.locate(path), { throwIfNoEntry: false }) } catch { skip(path, 'inside a symlinked folder'); continue }
       if (!stat) continue
       if (!stat.isFile()) { skip(path, 'not a regular file'); continue }
-      if (stat.size > MAX_FILE) { skip(path, 'over 10 MB'); continue }
+      if (stat.size > MAX_SYNC_FILE) { skip(path, 'over 2 GB; use a mounted drive'); continue }
       const stamp = `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.mode}`
       const cached = state.stats[path]
       const id = cached?.stamp === stamp ? cached.id : this.identify(path)
@@ -117,10 +124,26 @@ export class Workspace {
     return { local, skipped }
   }
 
-  write(path, data, id) {
+  /** Downloads a version into .baton/, checked against its id. Returns the temporary file. */
+  async download(path, version, id) {
+    const { size, chunks } = await this.hub('stat', { path, version })
+    if (contentHash(size, chunks) !== id.slice(0, 64)) throw new Error('content does not match its checksum')
+    const tmp = tmpName(this.meta('.')), fd = fs.openSync(tmp, 'wx', id.endsWith('x') ? 0o755 : 0o644)
+    try {
+      for (const [index, chunk] of chunks.entries()) {
+        const data = await this.hub('readChunk', { path, version, index })
+        if (sha256(data) !== chunk) throw new Error('content does not match its checksum')
+        fs.writeSync(fd, data, 0, data.length, index * CHUNK)
+      }
+      return tmp
+    } catch (error) { fs.rmSync(tmp, { force: true }); throw error }
+    finally { fs.closeSync(fd) }
+  }
+  /** Moves a downloaded file into place in one step, so nobody sees half of it. */
+  place(tmp, path) {
     const file = this.locate(path)
     fs.mkdirSync(dirname(file), { recursive: true })
-    writeAtomic(file, data, id.endsWith('x') ? 0o755 : 0o644)
+    fs.renameSync(tmp, file)
   }
   remove(path) {
     fs.rmSync(this.locate(path), { force: true })
@@ -173,6 +196,25 @@ export class Workspace {
     })
   }
 
+  /** Calls onChange when files change here or on the hub. */
+  async follow(onChange, signal) {
+    let timer
+    const soon = () => { clearTimeout(timer); timer = setTimeout(onChange, 300) }
+    const watcher = fs.watch(this.root, { recursive: true }, (_, name) => { if (!name || !/^(\.baton|\.git|node_modules)(\/|$)|\.baton-tmp-/.test(name)) soon() })
+    signal?.addEventListener('abort', () => { watcher.close(); clearTimeout(timer) })
+    for (let since = this.loadState().seq; !signal?.aborted;) {
+      try {
+        const { seq } = await this.hub('watch', { since }, signal)
+        if (seq > since) { since = seq; soon() }
+      } catch (error) {
+        if (signal?.aborted) break
+        if (error.status === 401) throw error
+        await sleep(3000)
+        soon()
+      }
+    }
+  }
+
   async pull(state, scope, report) {
     const { seq, files } = await this.hub('changes', { since: state.seq })
     const { local } = this.scan(state, scope)
@@ -197,38 +239,40 @@ export class Workspace {
     const base = state.files[path] ?? { version: 0, id: null }
     if (version <= base.version) return
     const accept = () => { state.files[path] = { version, id } }
-    const content = async v => Buffer.from((await this.hub('read', { path, version: v })).content, 'base64')
 
     if (scanned === id) return accept()
-    const incoming = id && await content(version)
-    if (incoming && sha256(incoming) !== id.slice(0, 64)) throw new Error('content does not match its checksum')
-    const ancestor = scanned !== base.id && scanned && base.id && id ? await content(base.version) : null
+    const temps = []
+    const fetch = async (v, contentId) => { const tmp = await this.download(path, v, contentId); temps.push(tmp); return tmp }
+    try {
+      const incoming = id && await fetch(version, id)
+      const ancestor = scanned !== base.id && scanned && base.id && id && remote.size <= MAX_MERGE ? await fetch(base.version, base.id) : null
 
-    // Everything below is synchronous. Re-read first, in case an agent edited the file while we were downloading.
-    const mine = this.identify(path)
-    if (mine === undefined) throw new Error('something other than a regular file is in the way')
-    if (mine === id) return accept()
-    if (mine === base.id) {
-      if (id) this.write(path, incoming, id); else this.remove(path)
-      report.pulled.push(path)
-      return accept()
-    }
-    if (!id) return accept()                                                        // deleted there, edited here: keep the edit
-    if (!mine) { this.write(path, incoming, id); report.pulled.push(path); return accept() } // the reverse
+      // Everything below is synchronous. Re-read first, in case an agent edited the file while we were downloading.
+      const mine = this.identify(path)
+      if (mine === undefined) throw new Error('something other than a regular file is in the way')
+      if (mine === id) return accept()
+      if (mine === base.id) {
+        if (id) this.place(incoming, path); else this.remove(path)
+        report.pulled.push(path)
+        return accept()
+      }
+      if (!id) return accept()                                                              // deleted there, edited here: keep the edit
+      if (!mine) { this.place(incoming, path); report.pulled.push(path); return accept() }  // the reverse
 
-    const ours = fs.readFileSync(this.locate(path))
-    const merged = ancestor && merge(ours, ancestor, incoming)
-    if (merged) {
-      this.write(path, merged, id)
-      report.merged.push(path)
-    } else {
-      // Never put conflict markers in live code: the shared version takes the path, ours is kept beside it.
-      const copy = `${path}.baton-conflict-${randomBytes(3).toString('hex')}`
-      fs.writeFileSync(join(this.root, copy), ours, { flag: 'wx' })
-      this.write(path, incoming, id)
-      report.conflicts.push({ path, yours: copy, theirs: remote.actor })
-    }
-    accept()
+      const file = this.locate(path)
+      const merged = ancestor && merge(file, ancestor, incoming)
+      if (merged) {
+        writeAtomic(file, merged, id.endsWith('x') ? 0o755 : 0o644)
+        report.merged.push(path)
+      } else {
+        // Never put conflict markers in live code: the shared version takes the path, ours is kept beside it.
+        const copy = `${path}.baton-conflict-${randomBytes(3).toString('hex')}`
+        fs.renameSync(file, join(this.root, copy))
+        this.place(incoming, path)
+        report.conflicts.push({ path, yours: copy, theirs: remote.actor })
+      }
+      accept()
+    } finally { for (const tmp of temps) fs.rmSync(tmp, { force: true }) }
   }
 
   /** Returns false if someone else committed first and we need to pull again. */
@@ -251,7 +295,7 @@ export class Workspace {
     if (undoDeletes) {
       for (const path of deletes) {
         const { version, id } = state.files[path]
-        this.write(path, Buffer.from((await this.hub('read', { path, version })).content, 'base64'), id)
+        this.place(await this.download(path, version, id), path)
         report.pulled.push(path)
       }
     } else if (deletes.length > HOLD_DELETES_OVER && confirmDeletes !== deletes.length) report.held = deletes
@@ -269,34 +313,55 @@ export class Workspace {
     for (const path of paths) {
       const base = state.files[path]?.version ?? 0
       const file = this.locate(path), stat = fs.lstatSync(file, { throwIfNoEntry: false })
-      if (stat && (!stat.isFile() || stat.size > MAX_FILE)) continue
+      if (stat && (!stat.isFile() || stat.size > MAX_SYNC_FILE)) continue
       if (!stat) {
         if (state.files[path]?.id) batch.push({ path, base, id: null, content: null })
       } else {
-        const data = fs.readFileSync(file), executable = !!(stat.mode & 0o100)
-        if (bytes + data.length > BATCH_BYTES && !await flush()) return false
-        batch.push({ path, base, id: sha256(data) + (executable ? 'x' : ''), content: data.toString('base64'), executable })
-        bytes += data.length
+        const executable = !!(stat.mode & 0o100)
+        const change = stat.size <= INLINE ? inline(fs.readFileSync(file)) : await this.uploadLarge(file, path, state.files[path])
+        if (!change) continue // it changed while uploading; the next sync takes it
+        if (bytes + change.sent > BATCH_BYTES && !await flush()) return false
+        const { sent, hash, ...body } = change
+        batch.push({ path, base, id: hash + (executable ? 'x' : ''), executable, ...body })
+        bytes += sent
       }
       if (batch.length >= BATCH_FILES && !await flush()) return false
     }
     return flush()
   }
 
+  /** Sends only the chunks the hub doesn't already have in the version we started from. */
+  async uploadLarge(file, path, known) {
+    const fd = fs.openSync(file, 'r')
+    try {
+      const before = fs.fstatSync(fd), { size, chunks, hash } = hashFile(fd)
+      const old = new Set(known?.id ? (await this.hub('stat', { path, version: known.version })).chunks : [])
+      for (const [i, chunk] of chunks.entries()) {
+        if (old.has(chunk)) continue
+        const data = Buffer.alloc(Math.min(CHUNK, size - i * CHUNK))
+        fs.readSync(fd, data, 0, data.length, i * CHUNK)
+        if ((await this.hub('putChunk', { data })).chunk !== chunk) return null
+        old.add(chunk)
+      }
+      const after = fs.fstatSync(fd)
+      if (after.mtimeMs !== before.mtimeMs || after.size !== before.size) return null
+      return { size, chunks, hash, sent: 0, ...(known?.id && { reuse: { path, version: known.version } }) }
+    } finally { fs.closeSync(fd) }
+  }
+
   async restore(path, version) {
-    const { id, content } = await this.hub('read', { path, version })
-    this.write(path, Buffer.from(content, 'base64'), id)
+    const { id } = await this.hub('stat', { path, version })
+    this.place(await this.download(path, version, id), path)
     return this.sync()
   }
 }
 
-/** Three-way text merge. Null if the edits overlap or any side is binary. */
+const inline = data => ({ content: data.toString('base64'), hash: sha256(data), sent: data.length })
+
+/** Three-way text merge of three files. Null if the edits overlap, or any side is binary or large. */
 function merge(ours, base, theirs) {
-  if ([ours, base, theirs].some(b => b.includes(0))) return null
-  const dir = fs.mkdtempSync(join(tmpdir(), 'baton-merge-'))
-  try {
-    const files = [ours, base, theirs].map((data, i) => { const f = join(dir, String(i)); fs.writeFileSync(f, data); return f })
-    const result = spawnSync('git', ['merge-file', '-p', ...files], { maxBuffer: 1 << 28 })
-    return result.status === 0 ? result.stdout : null
-  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+  const files = [ours, base, theirs]
+  if (files.some(f => fs.statSync(f).size > MAX_MERGE || fs.readFileSync(f).includes(0))) return null
+  const result = spawnSync('git', ['merge-file', '-p', ...files], { maxBuffer: 1 << 28 })
+  return result.status === 0 ? result.stdout : null
 }

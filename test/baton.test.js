@@ -12,6 +12,7 @@ import { Workspace } from '../src/workspace.js'
 import { actions, run } from '../src/actions.js'
 import { captureChat, redact } from '../src/chat.js'
 import { setup } from '../src/setup.js'
+import { CHUNK, contentHash, sha256 } from '../src/content.js'
 import { isSyncable } from '../src/paths.js'
 
 let tmp, store, server, url, n = 0
@@ -116,7 +117,7 @@ test('limited members only see and change their paths', async () => {
   a.put('api/x', '1'); a.put('secret/plan', 's'); a.put('api-private', 's'); await a.sync(); await b.sync()
   assert.ok(b.has('api/x') && !b.has('secret/plan') && !b.has('api-private'))
   const call = (op, args) => () => store.call(guest, 'x', op, args)
-  assert.throws(call('read', { path: 'secret/plan', version: 1 }), /Outside/)
+  for (const op of ['stat', 'readChunk']) assert.throws(call(op, { path: 'secret/plan', version: 1 }), /Outside/)
   assert.throws(call('history', { path: 'secret/plan' }), /Outside/)
   assert.throws(call('commit', { changes: [{ path: 'secret/plan', base: 1, content: '' }] }), /Outside/)
   assert.throws(call('invite', { name: 'eve' }), /owner/)
@@ -310,4 +311,49 @@ test('large deletions are held until confirmed or undone', async () => {
   assert.equal((await a.sync({ confirmDeletes: 24 })).held.length, 25)
   await a.sync({ undoDeletes: true }); assert.equal(a.cat('d/3'), 'd/3')
   names.forEach(a.rm); await a.sync({ confirmDeletes: 25 }); await b.sync(); assert.ok(!b.has('d/3'))
+})
+
+const big = (...edits) => { const b = Buffer.alloc(CHUNK * 3 + 100, 'abc'); for (const [at, t] of edits) b.write(t, at); return b }
+
+test('large files travel in chunks, and an edit sends only what changed', async () => {
+  const { a, b } = pair(), sent = []
+  const hub = a.hub; a.hub = (op, args) => { if (op === 'putChunk') sent.push(args.data.length); return hub(op, args) }
+  a.put('big.bin', big([0, '1'], [CHUNK, '2'], [CHUNK * 2, '3'])); await a.sync(); await b.sync()
+  assert.ok(fs.readFileSync(join(b.root, 'big.bin')).equals(big([0, '1'], [CHUNK, '2'], [CHUNK * 2, '3']))); assert.equal(sent.length, 4)
+  a.put('big.bin', big([0, '1'], [CHUNK, 'CHANGED'], [CHUNK * 2, '3'])); await a.sync(); await b.sync()
+  assert.equal(sent.length, 5); assert.equal(sha256(fs.readFileSync(join(b.root, 'big.bin'))), sha256(fs.readFileSync(join(a.root, 'big.bin'))))
+  assert.deepEqual(fs.readdirSync(join(b.root, '.baton')).filter(f => f.includes('tmp')), [])
+})
+
+test('knowing a chunk hash is not enough to read or use it', async () => {
+  const { a, b } = pair({ paths: ['api'] })
+  const data = Buffer.alloc(CHUNK + 5, 'secret'), chunks = [sha256(data.subarray(0, CHUNK)), sha256(data.subarray(CHUNK))]
+  a.put('secret/big', data); await a.sync()
+  const use = extra => b.hub('commit', { changes: [{ path: 'api/x', base: 0, size: data.length, chunks, ...extra }] })
+  await assert.rejects(use(), /Missing chunk/); await assert.rejects(use({ reuse: { path: 'secret/big', version: 1 } }), /Outside/)
+  await assert.rejects(b.hub('commit', { changes: [{ path: 'api/x', base: 0, copy: { path: 'secret/big', version: 1 } }] }), /Outside/)
+  await a.hub('commit', { changes: [{ path: 'moved', base: 0, copy: { path: 'secret/big', version: 1 } }, { path: 'secret/big', base: 1, content: null }] })
+  assert.equal((await a.hub('stat', { path: 'moved', version: 1 })).id, contentHash(data.length, chunks))
+  await b.hub('putChunk', { data: Buffer.from('tiny') })
+  await assert.rejects(b.hub('commit', { changes: [{ path: 'api/x', base: 0, size: 9, chunks: [sha256(Buffer.from('tiny'))] }] }), /wrong size/)
+})
+
+test('garbage collection removes only unused chunks', async () => {
+  const { a } = pair()
+  const { chunk } = await a.hub('putChunk', { data: Buffer.from('orphan') }), file = store.objectFile(chunk)
+  a.put('keep', big()); await a.sync()
+  store.collectGarbage(); assert.ok(fs.existsSync(file))
+  store.run('UPDATE uploads SET at = 0'); store.collectGarbage(); assert.ok(!fs.existsSync(file))
+  await a.restore('keep', 1); assert.ok(fs.readFileSync(join(a.root, 'keep')).equals(big()))
+})
+
+test('watch wakes as soon as something changes', async () => {
+  const { a, b } = pair()
+  const { seq } = await b.hub('changes', {}), started = Date.now(), waiting = b.hub('watch', { since: seq })
+  setTimeout(() => { a.put('f', '1'); a.sync() }, 100)
+  assert.ok((await waiting).seq > seq); assert.ok(Date.now() - started < 5000)
+  const stop = new AbortController(); let woke = 0
+  const following = b.follow(() => { woke++ }, stop.signal)
+  await new Promise(r => setTimeout(r, 300)); b.put('mine', 'x'); await new Promise(r => setTimeout(r, 1500))
+  assert.ok(woke > 0); stop.abort(); await following
 })

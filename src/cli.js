@@ -109,7 +109,9 @@ const commands = {
   async serve() {
     const adminToken = process.env.BATON_ADMIN_TOKEN || randomBytes(24).toString('base64url')
     const port = Number(o.port ?? process.env.PORT ?? 7777), host = o.host ?? '127.0.0.1'
-    const server = createHub(new Store(localHubFile()), { adminToken })
+    const store = new Store(localHubFile()), server = createHub(store, { adminToken })
+    store.collectGarbage()
+    setInterval(() => store.collectGarbage(), 3600_000)
     server.on('error', error => { console.error(error.message); process.exit(1) })
     server.listen(port, host, () => {
       console.log(`Hub running at http://${host}:${port} (data in ${localHubFile()})`)
@@ -120,13 +122,21 @@ const commands = {
 
   async watch() {
     const ws = open()
-    console.log('Syncing every 3 seconds. Ctrl-C to stop.')
-    for (let last = ''; ; await new Promise(r => setTimeout(r, 3000))) {
-      let text
-      try { text = describeSync(await ws.sync()) } catch (error) { if (error.status === 401) throw error; text = error.message }
-      if (text !== last && text !== 'Already up to date.') console.log(`${new Date().toLocaleTimeString()} ${text}`)
-      last = text
+    let running, again, last
+    const sync = async () => {
+      if (running) { again = true; return }
+      running = true
+      try {
+        const text = describeSync(await ws.sync())
+        if (text !== last && text !== 'Already up to date.') console.log(`${new Date().toLocaleTimeString()} ${text}`)
+        last = text
+      } catch (error) { if (error.message !== last) console.error(last = error.message) }
+      running = false
+      if (again) { again = false; sync() }
     }
+    console.log('Keeping this folder in sync. Ctrl-C to stop.')
+    await sync()
+    await ws.follow(sync)
   },
 
   async unshare() {
