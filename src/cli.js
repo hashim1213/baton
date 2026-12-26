@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto'
 import { basename, resolve } from 'node:path'
 import { homedir, userInfo } from 'node:os'
 import { parseArgs } from 'node:util'
+import { sha256 } from './content.js'
 import { Store } from './store.js'
 import { Workspace, findRoot, localHubFile, post } from './workspace.js'
 import { run, describeSync } from './actions.js'
@@ -141,15 +142,18 @@ const commands = {
   async revoke() { await open().hub('revoke', { name: need(rest[0], 'name') }); console.log(`${rest[0]} no longer has access. Files they already synced stay on their machine.`) },
 
   async serve() {
+    // A server can be given only the hash, so reading its settings doesn't reveal the token.
+    const givenHash = process.env.BATON_ADMIN_TOKEN_SHA256
+    if (givenHash && !/^[0-9a-f]{64}$/.test(givenHash)) throw new Error('BATON_ADMIN_TOKEN_SHA256 must be 64 lowercase hex characters')
     const adminToken = process.env.BATON_ADMIN_TOKEN || randomBytes(24).toString('base64url')
     const port = Number(o.port ?? process.env.PORT ?? 7777), host = o.host ?? '127.0.0.1'
-    const store = new Store(localHubFile()), server = createHub(store, { adminToken })
+    const store = new Store(localHubFile()), server = createHub(store, { adminHash: givenHash ?? sha256(adminToken) })
     store.collectGarbage()
     setInterval(() => store.collectGarbage(), 3600_000)
     server.on('error', error => { console.error(error.message); process.exit(1) })
     server.listen(port, host, () => {
       console.log(`Hub running at http://${host}:${server.address().port} (data in ${localHubFile()})`)
-      if (!process.env.BATON_ADMIN_TOKEN) console.log(`Admin token for creating workspaces remotely, valid for this run: ${adminToken}`)
+      if (!process.env.BATON_ADMIN_TOKEN && !givenHash) console.log(`Admin token for creating workspaces remotely, valid for this run: ${adminToken}`)
     })
   },
   async mcp() { serveMcp(open()) },

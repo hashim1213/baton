@@ -23,8 +23,8 @@ async function readJson(req) {
   return body
 }
 
-/** adminToken allows creating workspaces remotely; without it that endpoint is off. */
-export function createHub(store, { adminToken } = {}) {
+/** adminHash is the SHA-256 of the token that may create workspaces remotely; without it that endpoint is off. */
+export function createHub(store, { adminHash } = {}) {
   return createServer(async (req, res) => {
     const send = (status, body) => {
       res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store', ...(status === 413 && { connection: 'close' }) })
@@ -36,7 +36,7 @@ export function createHub(store, { adminToken } = {}) {
       if (!op) throw new HubError('Not found', 404)
       const token = req.headers.authorization?.match(/^Bearer (.+)$/)?.[1]
       if (op === 'createWorkspace') {
-        if (!adminToken || !token || !timingSafeEqual(Buffer.from(sha256(token)), Buffer.from(sha256(adminToken)))) throw new HubError('Admin token required', 401)
+        if (!adminHash || !token || !timingSafeEqual(Buffer.from(sha256(token)), Buffer.from(adminHash))) throw new HubError('Admin token required', 401)
         const { name, owner } = await readJson(req)
         return send(200, store.createWorkspace(name, owner))
       }

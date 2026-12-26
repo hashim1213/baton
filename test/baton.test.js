@@ -19,7 +19,7 @@ let tmp, store, server, url, n = 0
 before(async () => {
   tmp = fs.mkdtempSync(join(tmpdir(), 'baton-test-'))
   store = new Store(join(tmp, 'hub.db'))
-  server = createHub(store, { adminToken: 'admin' })
+  server = createHub(store, { adminHash: sha256('admin') })
   await new Promise(r => server.listen(0, '127.0.0.1', r))
   url = `http://127.0.0.1:${server.address().port}`
 })
@@ -166,7 +166,7 @@ test('restore brings back an old version', async () => {
 test('HTTP rejects bad tokens and bad input', async () => {
   const post = (op, token, body = '{}') => fetch(`${url}/v1/${op}`, { method: 'POST', body, headers: { authorization: `Bearer ${token}` } }).then(r => r.status)
   const { token } = pair()
-  assert.equal(await post('changes', 'nope'), 401); assert.equal(await post('createWorkspace', 'nope'), 401)
+  assert.equal(await post('changes', 'nope'), 401); assert.equal(await post('createWorkspace', 'nope'), 401); assert.equal(await post('createWorkspace', 'admin', '{"name":"n","owner":"o"}'), 200)
   assert.equal(await post('constructor', token), 404); assert.equal(await post('tx', token), 404); assert.equal(await post('changes', token, '{bad'), 400)
 })
 
