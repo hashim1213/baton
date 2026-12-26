@@ -4,37 +4,39 @@ import assert from 'node:assert/strict'
 import * as fs from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { execFileSync, spawn } from 'node:child_process'
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { CHUNK, sha256 } from '../src/content.js'
+import { CHUNK, sha256 } from '../src/content.ts'
+import type { Args, Store } from '../src/store.ts'
+import { errorMessage } from '../src/types.ts'
 
 const built = fs.existsSync(fileURLToPath(new URL('../drive/target/release/baton-drive', import.meta.url)))
 const skip = process.platform !== 'darwin' ? 'macOS only' : !built && 'run npm run build:drive first'
-const sleep = ms => new Promise(r => setTimeout(r, ms))
-let tmp, store, server, port, mounts, Store, Workspace, n = 0
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
+let tmp: string, store: Store, server: ChildProcess, port: number, mounts: typeof import('../src/mount.ts'), Workspace: typeof import('../src/workspace.ts').Workspace, n = 0
 
 before(async () => {
   if (skip) return
   tmp = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), 'baton-drive-')))
   process.env.BATON_HOME = join(tmp, 'home')
-  ;({ Store } = await import('../src/store.js')); ({ Workspace } = await import('../src/workspace.js')); mounts = await import('../src/mount.js')
+  const { Store } = await import('../src/store.ts'); ({ Workspace } = await import('../src/workspace.ts')); mounts = await import('../src/mount.ts')
   store = new Store(join(tmp, 'hub', 'hub.db'))
   await start(0)
 })
 // The hub needs its own process: reading a mounted file blocks this one until the hub has answered.
-const start = async p => {
-  server = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('../src/cli.js', import.meta.url)), 'serve', '--port', String(p)], { env: { ...process.env, BATON_HOME: join(tmp, 'hub') } })
-  server.stderr.pipe(process.stderr)
-  for await (const line of server.stdout) { port = Number(String(line).match(/127\.0\.0\.1:(\d+)/)[1]); break }
+const start = async (p: number) => {
+  server = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('../src/cli.ts', import.meta.url)), 'serve', '--port', String(p)], { env: { ...process.env, BATON_HOME: join(tmp, 'hub') } })
+  server.stderr!.pipe(process.stderr)
+  for await (const line of server.stdout!) { port = Number(String(line).match(/127\.0\.0\.1:(\d+)/)![1]); break }
 }
 const stop = () => new Promise(r => { server.on('exit', r); server.kill() })
 after(async () => {
   if (skip) return
-  for (const d of mounts.listDrives()) await mounts.unmount(d).catch(e => console.error(e.message))
+  for (const d of mounts.listDrives()) await mounts.unmount(d).catch(e => console.error(errorMessage(e)))
   await stop(); store.close(); fs.rmSync(tmp, { recursive: true, force: true })
 })
 
-async function eventually(check, what, ms = 15000) {
+async function eventually<T>(check: () => T | false | Promise<T | false>, what?: string, ms = 15000) {
   for (const end = Date.now() + ms; ;) {
     try { const v = await check(); if (v !== false) return v } catch (e) { if (Date.now() > end) throw e }
     assert.ok(Date.now() < end, `timed out: ${what ?? check}`)
@@ -42,21 +44,21 @@ async function eventually(check, what, ms = 15000) {
   }
 }
 /** A mounted drive for bob next to an ordinary synced folder for alice. */
-async function pair(invite = {}, seed = {}) {
+async function pair(invite: Partial<Args<'invite'>> = {}, seed: Record<string, string | Buffer> = {}) {
   const url = `http://127.0.0.1:${port}`, id = n++
   const { token } = store.createWorkspace(`demo ${id}`, 'alice'), guest = store.call(token, 'x', 'invite', { name: 'bob', instructions: true, ...invite })
   const root = join(tmp, `folder${id}`); fs.mkdirSync(root)
-  const a = Workspace.create(root, { hub: url, token })
-  const files = dir => ({ put: (p, t) => { fs.mkdirSync(join(dir, p, '..'), { recursive: true }); fs.writeFileSync(join(dir, p), t) }, cat: p => fs.readFileSync(join(dir, p), 'utf8'), has: p => fs.existsSync(join(dir, p)), at: p => join(dir, p) })
-  Object.assign(a, files(root))
+  const ws = Workspace.create(root, { hub: url, token })
+  const files = (dir: string) => ({ put: (p: string, t: string | Buffer) => { fs.mkdirSync(join(dir, p, '..'), { recursive: true }); fs.writeFileSync(join(dir, p), t) }, cat: (p: string) => fs.readFileSync(join(dir, p), 'utf8'), has: (p: string) => fs.existsSync(join(dir, p)), at: (p: string) => join(dir, p) })
+  const a = Object.assign(ws, files(root))
   for (const [p, t] of Object.entries(seed)) a.put(p, t)
   await a.sync()
   const config = { hub: url, token: guest.token }, at = join(tmp, `drive${id}`)
   const { stateDir } = await mounts.mount(config, at)
-  const d = { ...files(at), dir: at, stateDir, config, status: () => mounts.readStatus(stateDir), pid: () => mounts.readStatus(stateDir).pid }
-  d.synced = () => eventually(async () => { await sleep(400); const s = d.status(); return s.state === 'synced' && s }, 'drive synced')
-  d.pull = async () => { await d.synced(); return a.sync() }
-  d.unmount = () => mounts.unmount(mounts.findDrive(at))
+  const status = () => mounts.readStatus(stateDir)!
+  const synced = () => eventually(async () => { await sleep(400); const s = status(); return s.state === 'synced' && s }, 'drive synced')
+  const d = { ...files(at), dir: at, stateDir, config, status, synced, pid: () => status().pid,
+    pull: async () => { await synced(); return a.sync() }, unmount: () => mounts.unmount(mounts.findDrive(at)) }
   return { a, d, token }
 }
 const opts = { skip, concurrency: true }
@@ -94,10 +96,10 @@ test('mounted drive', opts, async t => {
       assert.ok(part.equals(data.subarray(CHUNK * 4 + 7, CHUNK * 4 + 17)))
       const cached = fs.readdirSync(join(d.stateDir, 'cache'), { recursive: true }).filter(f => f.includes('/')).length
       assert.ok(cached < 7, `only some chunks downloaded, got ${cached}`)
-      const before = store.all('SELECT count(*) AS c FROM uploads')[0].c
+      const before = store.all<{ c: number }>('SELECT count(*) AS c FROM uploads')[0].c
       const w = fs.openSync(d.at('big'), 'r+'); fs.writeSync(w, 'EDIT', CHUNK * 2); fs.closeSync(w); data.write('EDIT', CHUNK * 2)
       await d.pull(); assert.equal(sha256(fs.readFileSync(a.at('big'))), sha256(data)); assert.equal(sha256(fs.readFileSync(d.at('big'))), sha256(data))
-      assert.ok(store.all('SELECT count(*) AS c FROM uploads')[0].c - before <= 2)
+      assert.ok(store.all<{ c: number }>('SELECT count(*) AS c FROM uploads')[0].c - before <= 2)
     }),
 
     t.test('private and generated files stay on this machine', async () => {
@@ -110,18 +112,18 @@ test('mounted drive', opts, async t => {
 
     t.test('git works on the drive', async () => {
       const { a, d } = await pair({}, { 'a.txt': 'a\n' })
-      const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args], { cwd: d.dir, stdio: 'pipe' }).toString()
+      const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args], { cwd: d.dir, stdio: 'pipe' }).toString()
       git('init', '-q'); git('add', '.'); git('commit', '-qm', 'one'); d.put('a.txt', 'b\n'); git('commit', '-qam', 'two'); git('checkout', '-q', 'HEAD~1')
       assert.equal(d.cat('a.txt'), 'a\n'); assert.equal(git('status', '--porcelain'), ''); git('fsck'); await d.pull(); assert.ok(!a.has('.git'))
     }),
 
     t.test('edits in two places merge, or keep both', async () => {
-      const text = (...e) => { const l = Array.from({ length: 20 }, (_, i) => `line ${i}`); for (const [i, t] of e) l[i] = t; return l.join('\n') + '\n' }
+      const text = (...e: [number, string][]) => { const l = Array.from({ length: 20 }, (_, i) => `line ${i}`); for (const [i, t] of e) l[i] = t; return l.join('\n') + '\n' }
       const { a, d } = await pair({}, { m: text(), c: 'base\n' })
       a.put('m', text([1, 'ALICE'])); a.put('c', 'alice\n'); d.put('m', text([18, 'BOB'])); d.put('c', 'bob\n')
       await a.sync() // lands while the drive's edits are still waiting
       await eventually(() => d.cat('m') === text([1, 'ALICE'], [18, 'BOB']) && d.cat('c') === 'alice\n', 'merged')
-      const copy = fs.readdirSync(d.dir).find(f => f.startsWith('c.baton-conflict-')); assert.equal(d.cat(copy), 'bob\n')
+      const copy = fs.readdirSync(d.dir).find(f => f.startsWith('c.baton-conflict-'))!; assert.equal(d.cat(copy), 'bob\n')
       await d.pull(); assert.equal(a.cat('m'), d.cat('m')); assert.match(d.status().problems[0].problem, /two places/)
     }),
 
@@ -154,8 +156,8 @@ test('mounted drive', opts, async t => {
     }),
 
     t.test('many files at once, and random edits, end up identical', async () => {
-      const { a, d } = await pair(), want = {}
-      let seed = 7; const rnd = k => (seed = seed * 48271 % 2147483647) % k
+      const { a, d } = await pair(), want: Record<string, string> = {}
+      let seed = 7; const rnd = (k: number) => (seed = seed * 48271 % 2147483647) % k
       for (let i = 0; i < 400; i++) {
         const p = `t/${rnd(6)}/${rnd(40)}`, names = Object.keys(want), some = names[rnd(names.length || 1)]
         const op = rnd(10)

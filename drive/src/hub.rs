@@ -1,4 +1,4 @@
-//! Talks to the hub, and computes the same content ids as src/content.js.
+//! Talks to the hub, and computes the same content ids as src/content.ts.
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -119,7 +119,7 @@ impl Hub {
 mod tests {
     #[test]
     fn content_ids_match_the_hub() {
-        // Values from src/content.js.
+        // Values from src/content.ts.
         assert_eq!(super::sha256(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
         assert_eq!(super::content_hash(5, &["a".into(), "b".into()]), "61c65311539e509f00613169111851c71d2170fc2996d0b9cacd70979ef82362");
     }

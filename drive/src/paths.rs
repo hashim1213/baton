@@ -1,4 +1,4 @@
-//! The same rules as src/paths.js; test/paths.json checks both.
+//! The same rules as src/paths.ts; test/paths.json checks both.
 
 const BLOCKED_SEGMENTS: &[&str] = &[
     ".git", ".baton", ".claude", ".codex", ".cursor", ".vscode", ".idea", "node_modules",

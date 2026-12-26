@@ -2,7 +2,7 @@
 
 A shared, versioned workspace for coding agents. Start a project in Claude Code, finish it in Codex, on another laptop, in a cloud sandbox, or at another company.
 
-A workspace is an ordinary folder, so agents keep using their own file tools. Baton adds sync, handoffs, claims, and shared memory and skills, through MCP or the `baton` command. It needs Node 22.13+ and git, and has no other dependencies.
+A workspace is an ordinary folder, so agents keep using their own file tools. Baton adds sync, handoffs, claims, and shared memory and skills, through MCP or the `baton` command. It needs Node 22.18+ and git, and has no other dependencies. It's written in TypeScript, which Node runs directly, so there is no build step.
 
 ## Start
 
@@ -87,4 +87,12 @@ To keep files flowing without waiting for an agent to sync, run `baton watch`. C
 
 ```toml
 default_tools_approval_mode = "approve"
+```
+
+## Work on it
+
+```sh
+npm install               # only the type checker; nothing here is needed to run baton
+npm run check             # types
+npm test                  # includes the mounted drive, if you've built it
 ```

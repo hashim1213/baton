@@ -4,36 +4,57 @@ import { randomBytes } from 'node:crypto'
 import * as fs from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, parse, resolve } from 'node:path'
-import { CHUNK, contentHash, hashFile, sha256 } from './content.js'
-import { Store, HubError } from './store.js'
-import { askDrive, isRunning, readStatus } from './mount.js'
-import { isSyncable, isInstruction, inScope } from './paths.js'
+import { CHUNK, contentHash, hashFile, sha256 } from './content.ts'
+import { Store, HubError, type Args, type CommitResult, type Hub, type Op, type Result } from './store.ts'
+import { errorCode, errorMessage, type Change, type FileEntry, type Scope, type SyncReport } from './types.ts'
+import { askDrive, isRunning, readStatus } from './mount.ts'
+import { isSyncable, isInstruction, inScope } from './paths.ts'
 
 const BATCH_BYTES = 8 * 1024 * 1024, BATCH_FILES = 500, HOLD_DELETES_OVER = 20
 export const MAX_SYNC_FILE = 2 * 1024 ** 3 // larger files belong on a mounted drive, which doesn't copy them
 const INLINE = 1024 * 1024, MAX_MERGE = 4 * 1024 * 1024
-const sleep = ms => new Promise(r => setTimeout(r, ms))
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 export const localHubFile = () => join(process.env.BATON_HOME || join(homedir(), '.baton'), 'hub.db')
 
-export function connect({ hub, token }, agent) {
+export interface Config {
+  hub: string // a URL, or "local" for the database on this machine
+  token: string
+  drive?: string // state folder of the mounted drive this workspace is on
+}
+/** What this folder looked like after its last sync. */
+interface State {
+  seq: number
+  files: Record<string, { version: number; id: string | null }>
+  stats: Record<string, { stamp: string; id: string }> // saves re-hashing files that haven't changed
+}
+interface SyncOptions { confirmDeletes?: number; undoDeletes?: boolean }
+
+export function connect({ hub, token }: Config, agent: string): Hub {
   if (hub === 'local') {
     const store = new Store(localHubFile())
-    return async (op, args, signal) => store.call(token, agent, op, args, signal)
+    return async <K extends Op>(op: K, args?: Args<K>, signal?: AbortSignal) => await (store.call(token, agent, op, args, signal) as Result<K> | Promise<Result<K>>)
   }
   return (op, args, signal) => post(hub, token, op, args, agent, signal)
 }
 
-export async function post(hub, token, op, args = {}, agent = 'cli', signal) {
-  const raw = Buffer.isBuffer(args.data), timeout = AbortSignal.timeout(120_000)
-  let res
+export async function post<K extends Op>(hub: string, token: string, op: K, args?: Args<K>, agent = 'cli', signal?: AbortSignal): Promise<Result<K>> {
+  return request(hub, token, op, args ?? {}, agent, signal) as Promise<Result<K>>
+}
+export async function createWorkspace(hub: string, adminToken: string, name: string, owner: string) {
+  return await request(hub, adminToken, 'createWorkspace', { name, owner }) as ReturnType<Store['createWorkspace']>
+}
+
+async function request(hub: string, token: string, op: string, args: object, agent = 'cli', signal?: AbortSignal): Promise<unknown> {
+  const data = 'data' in args && Buffer.isBuffer(args.data) ? args.data : null, timeout = AbortSignal.timeout(120_000)
+  let res: Response
   try {
     res = await fetch(`${hub}/v1/${op}`, {
-      method: 'POST', body: raw ? args.data : JSON.stringify(args), signal: signal ? AbortSignal.any([signal, timeout]) : timeout, redirect: 'error',
-      headers: { authorization: `Bearer ${token}`, 'content-type': raw ? 'application/octet-stream' : 'application/json', 'x-baton-agent': agent },
+      method: 'POST', body: data ? new Uint8Array(data) : JSON.stringify(args), signal: signal ? AbortSignal.any([signal, timeout]) : timeout, redirect: 'error',
+      headers: { authorization: `Bearer ${token}`, 'content-type': data ? 'application/octet-stream' : 'application/json', 'x-baton-agent': agent },
     })
-  } catch (error) { throw new HubError(`Can't reach the hub at ${hub} (${error.cause?.code || error.message})`, 503) }
+  } catch (error) { throw new HubError(`Can't reach the hub at ${hub} (${errorCode((error as Error).cause) || errorMessage(error)})`, 503) }
   if (res.ok && res.headers.get('content-type') === 'application/octet-stream') return Buffer.from(await res.arrayBuffer())
-  const body = await res.json().catch(() => ({}))
+  const body = await res.json().catch(() => ({})) as { error?: string }
   if (!res.ok) throw new HubError(body.error || `Hub returned ${res.status}`, res.status)
   return body
 }
@@ -45,15 +66,20 @@ export function findRoot(start = process.cwd()) {
   }
 }
 
-const tmpName = dir => join(dir, `.baton-tmp-${randomBytes(4).toString('hex')}`)
-function writeAtomic(file, data, mode = 0o644) {
+const tmpName = (dir: string) => join(dir, `.baton-tmp-${randomBytes(4).toString('hex')}`)
+function writeAtomic(file: string, data: string | Buffer, mode = 0o644) {
   const tmp = tmpName(dirname(file))
   try { fs.writeFileSync(tmp, data, { mode, flag: 'wx' }); fs.renameSync(tmp, file) }
   catch (error) { fs.rmSync(tmp, { force: true }); throw error }
 }
 
 export class Workspace {
-  static create(root, config) {
+  root: string
+  config: Config
+  agent!: string // set by setAgent
+  hub!: Hub
+
+  static create(root: string, config: Config) {
     const dir = join(root, '.baton')
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
     fs.writeFileSync(join(dir, '.gitignore'), '*\n') // holds the token; keep it out of git
@@ -61,33 +87,33 @@ export class Workspace {
     return new Workspace(root)
   }
 
-  constructor(root, agent = process.env.BATON_AGENT || 'cli') {
+  constructor(root: string, agent = process.env.BATON_AGENT || 'cli') {
     this.root = fs.realpathSync(root)
     this.config = JSON.parse(fs.readFileSync(this.meta('config.json'), 'utf8'))
     this.setAgent(agent)
   }
-  setAgent(agent) { this.agent = agent; this.hub = connect(this.config, agent) }
-  meta(name) { return join(this.root, '.baton', name) }
+  setAgent(agent: string) { this.agent = agent; this.hub = connect(this.config, agent) }
+  meta(name: string) { return join(this.root, '.baton', name) }
 
   // --- disk ---------------------------------------------------------------
 
   /** Refuse to follow symlinks: a synced path must never reach outside the workspace. */
-  locate(path) {
-    if (!isSyncable(path)) throw new Error(`Refusing unsafe path: ${path}`)
+  locate(path: string) {
+    if (!isSyncable(path)) throw new Error(`Refusing unsafe path: ${String(path)}`)
     const parts = path.split('/')
     let dir = this.root
     for (const part of parts.slice(0, -1)) {
       dir = join(dir, part)
       if (fs.lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error(`Refusing to go through a symlink: ${path}`)
     }
-    return join(dir, parts.at(-1))
+    return join(dir, parts.at(-1)!)
   }
 
   /** Current content id, null if absent, or undefined if something that isn't a regular file is there. */
-  identify(path) {
+  identify(path: string) {
     const file = this.locate(path)
     let stat
-    try { stat = fs.lstatSync(file, { throwIfNoEntry: false }) } catch (e) { if (e.code === 'ENOTDIR') return null; throw e }
+    try { stat = fs.lstatSync(file, { throwIfNoEntry: false }) } catch (e) { if (errorCode(e) === 'ENOTDIR') return null; throw e }
     if (!stat) return null
     if (!stat.isFile()) return undefined
     const fd = fs.openSync(file, 'r')
@@ -95,15 +121,15 @@ export class Workspace {
   }
 
   /** Git does the listing (against an empty private index), so .gitignore rules behave exactly as in git. */
-  scan(state, scope) {
+  private scan(state: State, scope: Scope) {
     const gitDir = this.meta('git')
     if (!fs.existsSync(gitDir)) execFileSync('git', ['init', '-q', '--bare', gitDir], { stdio: 'pipe' })
     const args = [`--git-dir=${gitDir}`, `--work-tree=${this.root}`, '-c', 'core.quotepath=off', '-c', 'core.bare=false', 'ls-files', '-oz', '--exclude-standard']
     if (fs.existsSync(join(this.root, '.batonignore'))) args.push('--exclude-from=.batonignore')
     const listed = execFileSync('git', args, { cwd: this.root, maxBuffer: 1 << 28, stdio: 'pipe' }).toString().split('\0')
 
-    const local = {}, skipped = new Map()
-    const skip = (path, why) => skipped.set(path, `${path} (${why})`)
+    const local: Record<string, string> = {}, skipped = new Map<string, string>()
+    const skip = (path: string, why: string) => skipped.set(path, `${path} (${why})`)
     const known = Object.keys(state.files).filter(p => state.files[p].id)
     // Known files that are now ignored but still on disk stay tracked; otherwise ignoring would delete them for everyone.
     for (const path of new Set([...listed, ...known])) {
@@ -126,7 +152,7 @@ export class Workspace {
   }
 
   /** Downloads a version into .baton/, checked against its id. Returns the temporary file. */
-  async download(path, version, id) {
+  private async download(path: string, version: number, id: string) {
     const { size, chunks } = await this.hub('stat', { path, version })
     if (contentHash(size, chunks) !== id.slice(0, 64)) throw new Error('content does not match its checksum')
     const tmp = tmpName(this.meta('.')), fd = fs.openSync(tmp, 'wx', id.endsWith('x') ? 0o755 : 0o644)
@@ -141,12 +167,12 @@ export class Workspace {
     finally { fs.closeSync(fd) }
   }
   /** Moves a downloaded file into place in one step, so nobody sees half of it. */
-  place(tmp, path) {
+  private place(tmp: string, path: string) {
     const file = this.locate(path)
     fs.mkdirSync(dirname(file), { recursive: true })
     fs.renameSync(tmp, file)
   }
-  remove(path) {
+  private remove(path: string) {
     fs.rmSync(this.locate(path), { force: true })
     for (let dir = dirname(path); dir !== '.'; dir = dirname(dir)) {
       try { fs.rmdirSync(join(this.root, dir)) } catch { break } // stops at the first non-empty folder
@@ -156,15 +182,15 @@ export class Workspace {
   // --- sync ---------------------------------------------------------------
 
   /** One sync at a time per folder, even with several agents in it. */
-  async locked(fn) {
+  private async locked<T>(fn: () => Promise<T>) {
     const lock = this.meta('lock')
     for (let tries = 0; ; tries++) {
       try { fs.writeFileSync(lock, String(process.pid), { flag: 'wx' }); break } catch (e) {
-        if (e.code !== 'EEXIST') throw e
+        if (errorCode(e) !== 'EEXIST') throw e
         let pid = 0
         try { pid = Number(fs.readFileSync(lock, 'utf8')) } catch {}
         let alive = true
-        if (pid) try { process.kill(pid, 0) } catch (err) { alive = err.code === 'EPERM' }
+        if (pid) try { process.kill(pid, 0) } catch (err) { alive = errorCode(err) === 'EPERM' }
         if (!alive) { fs.rmSync(lock, { force: true }); continue }
         if (tries > 600) throw new Error(`Another sync has been running for a minute (process ${pid}). If it's stuck, delete ${lock}`)
         await sleep(100)
@@ -174,15 +200,14 @@ export class Workspace {
   }
 
   /** On a mounted drive, syncing happens by itself. This waits until everything written so far is shared. */
-  async settleDrive({ confirmDeletes, undoDeletes }) {
-    const dir = this.config.drive, read = () => readStatus(dir)
-    if (!isRunning(read())) throw new Error('This drive is not mounted. Run `baton mounts` to check it.')
+  private async settleDrive(dir: string, { confirmDeletes, undoDeletes }: SyncOptions): Promise<SyncReport> {
+    let status = readStatus(dir)
+    if (!status || !isRunning(status)) throw new Error('This drive is not mounted. Run `baton mounts` to check it.')
     if (confirmDeletes !== undefined || undoDeletes) askDrive(dir, { confirmDeletes, undoDeletes })
-    const { role } = await this.hub('whoami'), before = new Set(read().unsaved)
-    let status
+    const { role } = await this.hub('whoami'), before = new Set(status.unsaved)
     for (let i = 0; i < 100; i++) {
       await sleep(i < 5 ? 100 : 300)
-      status = read() ?? status
+      status = readStatus(dir) ?? status
       for (const p of status.unsaved) before.add(p)
       const stuck = new Set([...status.held, ...status.problems.map(p => p.path)])
       if (i >= 4 && (status.error || status.unsaved.every(p => stuck.has(p)))) break
@@ -193,16 +218,16 @@ export class Workspace {
       skipped: [...status.problems.map(p => `${p.path} (${p.problem})`), ...status.unsaved.filter(p => !status.held.includes(p)).map(p => `${p} (still sending)`)] }
   }
 
-  loadState() {
+  private loadState(): State {
     try { return JSON.parse(fs.readFileSync(this.meta('state.json'), 'utf8')) }
-    catch (e) { if (e.code === 'ENOENT') return { seq: 0, files: {}, stats: {} }; throw e }
+    catch (e) { if (errorCode(e) === 'ENOENT') return { seq: 0, files: {}, stats: {} }; throw e }
   }
 
   /** confirmDeletes: how many held deletions the user approved. undoDeletes: bring those files back instead. */
-  sync({ confirmDeletes, undoDeletes = false } = {}) {
-    if (this.config.drive) return this.settleDrive({ confirmDeletes, undoDeletes })
+  sync({ confirmDeletes, undoDeletes = false }: SyncOptions = {}): Promise<SyncReport> {
+    if (this.config.drive) return this.settleDrive(this.config.drive, { confirmDeletes, undoDeletes })
     return this.locked(async () => {
-      const report = { pulled: [], pushed: [], merged: [], conflicts: [], skipped: [], held: [], readOnly: false }
+      const report: SyncReport = { pulled: [], pushed: [], merged: [], conflicts: [], skipped: [], held: [], readOnly: false }
       const state = this.loadState()
       const { role, scope, instructions } = await this.hub('whoami')
       try {
@@ -213,14 +238,14 @@ export class Workspace {
           if (attempt === 5) throw new Error('Files kept changing on the hub during sync; try again')
         }
       } finally { writeAtomic(this.meta('state.json'), JSON.stringify(state)) }
-      for (const key of ['pulled', 'pushed', 'merged']) report[key] = [...new Set(report[key])].sort()
+      for (const key of ['pulled', 'pushed', 'merged'] as const) report[key] = [...new Set(report[key])].sort()
       return report
     })
   }
 
   /** Calls onChange when files change here or on the hub. */
-  async follow(onChange, signal) {
-    let timer
+  async follow(onChange: () => void, signal?: AbortSignal) {
+    let timer: NodeJS.Timeout | undefined
     const soon = () => { clearTimeout(timer); timer = setTimeout(onChange, 300) }
     const watcher = fs.watch(this.root, { recursive: true }, (_, name) => { if (!name || !/^(\.baton|\.git|node_modules)(\/|$)|\.baton-tmp-/.test(name)) soon() })
     signal?.addEventListener('abort', () => { watcher.close(); clearTimeout(timer) })
@@ -230,14 +255,14 @@ export class Workspace {
         if (seq > since) { since = seq; soon() }
       } catch (error) {
         if (signal?.aborted) break
-        if (error.status === 401) throw error
+        if (error instanceof HubError && error.status === 401) throw error
         await sleep(3000)
         soon()
       }
     }
   }
 
-  async pull(state, scope, report) {
+  private async pull(state: State, scope: Scope, report: SyncReport) {
     const { seq, files } = await this.hub('changes', { since: state.seq })
     const { local } = this.scan(state, scope)
     const todo = files.filter(f => isSyncable(f.path))
@@ -248,7 +273,7 @@ export class Workspace {
         catch (error) {
           if (error instanceof HubError) throw error
           failed = true
-          report.skipped.push(`${f.path} (${error.message})`)
+          report.skipped.push(`${f.path} (${errorMessage(error)})`)
         }
       }
     }
@@ -256,29 +281,29 @@ export class Workspace {
     if (!failed) state.seq = seq // otherwise retry the whole range next time
   }
 
-  async applyRemote(state, remote, scanned, report) {
+  private async applyRemote(state: State, remote: FileEntry, scanned: string | null, report: SyncReport) {
     const { path, version, id } = remote
     const base = state.files[path] ?? { version: 0, id: null }
     if (version <= base.version) return
     const accept = () => { state.files[path] = { version, id } }
 
     if (scanned === id) return accept()
-    const temps = []
-    const fetch = async (v, contentId) => { const tmp = await this.download(path, v, contentId); temps.push(tmp); return tmp }
+    const temps: string[] = []
+    const fetch = async (v: number, contentId: string) => { const tmp = await this.download(path, v, contentId); temps.push(tmp); return tmp }
     try {
-      const incoming = id && await fetch(version, id)
-      const ancestor = scanned !== base.id && scanned && base.id && id && remote.size <= MAX_MERGE ? await fetch(base.version, base.id) : null
+      const incoming = id ? await fetch(version, id) : null
+      const ancestor = scanned !== base.id && scanned && base.id && id && remote.size! <= MAX_MERGE ? await fetch(base.version, base.id) : null
 
       // Everything below is synchronous. Re-read first, in case an agent edited the file while we were downloading.
       const mine = this.identify(path)
       if (mine === undefined) throw new Error('something other than a regular file is in the way')
       if (mine === id) return accept()
       if (mine === base.id) {
-        if (id) this.place(incoming, path); else this.remove(path)
+        if (incoming) this.place(incoming, path); else this.remove(path)
         report.pulled.push(path)
         return accept()
       }
-      if (!id) return accept()                                                              // deleted there, edited here: keep the edit
+      if (!id || !incoming) return accept()                                                              // deleted there, edited here: keep the edit
       if (!mine) { this.place(incoming, path); report.pulled.push(path); return accept() }  // the reverse
 
       const file = this.locate(path)
@@ -298,7 +323,7 @@ export class Workspace {
   }
 
   /** Returns false if someone else committed first and we need to pull again. */
-  async push(state, { scope, instructions, confirmDeletes, undoDeletes }, report) {
+  private async push(state: State, { scope, instructions, confirmDeletes, undoDeletes }: SyncOptions & { scope: Scope; instructions: boolean }, report: SyncReport) {
     const { local, skipped } = this.scan(state, scope)
     for (const line of skipped.values()) if (!report.skipped.includes(line)) report.skipped.push(line)
     let paths = [...new Set([...Object.keys(local), ...Object.keys(state.files)])]
@@ -317,16 +342,16 @@ export class Workspace {
     if (undoDeletes) {
       for (const path of deletes) {
         const { version, id } = state.files[path]
-        this.place(await this.download(path, version, id), path)
+        this.place(await this.download(path, version, id!), path) // it was in the list because it had content
         report.pulled.push(path)
       }
     } else if (deletes.length > HOLD_DELETES_OVER && confirmDeletes !== deletes.length) report.held = deletes
     if (undoDeletes || report.held.length) paths = paths.filter(p => local[p])
 
-    let batch = [], bytes = 0
+    let batch: (Change & { id: string | null })[] = [], bytes = 0
     const flush = async () => {
       if (!batch.length) return true
-      const result = await this.hub('commit', { changes: batch.map(({ id, ...change }) => change) })
+      const result: CommitResult = await this.hub('commit', { changes: batch.map(({ id, ...change }) => change) })
       if (result.conflicts) return false
       for (const { path, id } of batch) { state.files[path] = { version: result.versions[path], id }; report.pushed.push(path) }
       batch = []; bytes = 0
@@ -353,7 +378,7 @@ export class Workspace {
   }
 
   /** Sends only the chunks the hub doesn't already have in the version we started from. */
-  async uploadLarge(file, path, known) {
+  private async uploadLarge(file: string, path: string, known?: State['files'][string]) {
     const fd = fs.openSync(file, 'r')
     try {
       const before = fs.fstatSync(fd), { size, chunks, hash } = hashFile(fd)
@@ -371,17 +396,17 @@ export class Workspace {
     } finally { fs.closeSync(fd) }
   }
 
-  async restore(path, version) {
+  async restore(path: string, version: number) {
     const { id } = await this.hub('stat', { path, version })
     this.place(await this.download(path, version, id), path)
     return this.sync()
   }
 }
 
-const inline = data => ({ content: data.toString('base64'), hash: sha256(data), sent: data.length })
+const inline = (data: Buffer) => ({ content: data.toString('base64'), hash: sha256(data), sent: data.length })
 
 /** Three-way text merge of three files. Null if the edits overlap, or any side is binary or large. */
-function merge(ours, base, theirs) {
+function merge(ours: string, base: string, theirs: string) {
   const files = [ours, base, theirs]
   if (files.some(f => fs.statSync(f).size > MAX_MERGE || fs.readFileSync(f).includes(0))) return null
   const result = spawnSync('git', ['merge-file', '-p', ...files], { maxBuffer: 1 << 28 })

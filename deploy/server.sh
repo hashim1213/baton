@@ -41,7 +41,7 @@ ConditionPathIsMountPoint=/var/lib/baton
 [Service]
 User=baton
 Environment=BATON_HOME=/var/lib/baton/hub BATON_ADMIN_TOKEN_SHA256=@@ADMIN_HASH@@
-ExecStart=/opt/node/bin/node --disable-warning=ExperimentalWarning /opt/baton/src/cli.js serve --port 7777
+ExecStart=/opt/node/bin/node --disable-warning=ExperimentalWarning /opt/baton/src/cli.ts serve --port 7777
 Restart=always
 RestartSec=2
 NoNewPrivileges=yes

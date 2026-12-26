@@ -6,39 +6,42 @@ import { join } from 'node:path'
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
-import { Store } from '../src/store.js'
-import { createHub } from '../src/server.js'
-import { Workspace } from '../src/workspace.js'
-import { actions, run } from '../src/actions.js'
-import { captureChat, redact } from '../src/chat.js'
-import { setup } from '../src/setup.js'
-import { CHUNK, contentHash, sha256 } from '../src/content.js'
-import { isInstruction, isSyncable } from '../src/paths.js'
+import type { Server } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { Store, type Args, type Op } from '../src/store.ts'
+import { createHub } from '../src/server.ts'
+import { Workspace } from '../src/workspace.ts'
+import { actions, run } from '../src/actions.ts'
+import { captureChat, redact } from '../src/chat.ts'
+import { setup } from '../src/setup.ts'
+import { CHUNK, contentHash, sha256 } from '../src/content.ts'
+import type { ChatEntry, Change, Message } from '../src/types.ts'
+import { isInstruction, isSyncable } from '../src/paths.ts'
 
-let tmp, store, server, url, n = 0
+let tmp: string, store: Store, server: Server, url: string, n = 0
 before(async () => {
   tmp = fs.mkdtempSync(join(tmpdir(), 'baton-test-'))
   store = new Store(join(tmp, 'hub.db'))
   server = createHub(store, { adminHash: sha256('admin') })
-  await new Promise(r => server.listen(0, '127.0.0.1', r))
-  url = `http://127.0.0.1:${server.address().port}`
+  await new Promise<void>(r => server.listen(0, '127.0.0.1', r))
+  url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
 })
 after(() => { server.close(); store.close(); fs.rmSync(tmp, { recursive: true, force: true }) })
 
-const folder = (token, agent) => {
+const folder = (token: string, agent: string) => {
   const root = join(tmp, `w${n++}`); fs.mkdirSync(root)
   const ws = Workspace.create(root, { hub: url, token }); ws.setAgent(agent)
   return Object.assign(ws, {
-    put: (p, t) => { fs.mkdirSync(join(root, p, '..'), { recursive: true }); fs.writeFileSync(join(root, p), t) },
-    cat: p => fs.readFileSync(join(root, p), 'utf8'), has: p => fs.existsSync(join(root, p)), rm: p => fs.rmSync(join(root, p)),
+    put: (p: string, t: string | Buffer) => { fs.mkdirSync(join(root, p, '..'), { recursive: true }); fs.writeFileSync(join(root, p), t) },
+    cat: (p: string) => fs.readFileSync(join(root, p), 'utf8'), has: (p: string) => fs.existsSync(join(root, p)), rm: (p: string) => fs.rmSync(join(root, p)),
   })
 }
-const pair = (invite = {}) => {
+const pair = (invite: Partial<Args<'invite'>> = {}) => {
   const { token } = store.createWorkspace('demo', 'alice')
   const guest = store.call(token, 'x', 'invite', { name: 'bob', ...invite })
   return { a: folder(token, 'claude-code'), b: folder(guest.token, 'codex-mcp-client'), token, guest: guest.token }
 }
-const lines = (...edits) => { const l = Array.from({ length: 20 }, (_, i) => `line ${i}`); for (const [i, t] of edits) l[i] = t; return l.join('\n') + '\n' }
+const lines = (...edits: [number, string][]) => { const l = Array.from({ length: 20 }, (_, i) => `line ${i}`); for (const [i, t] of edits) l[i] = t; return l.join('\n') + '\n' }
 
 test('adds, edits, deletes, binary and executable files travel both ways', async () => {
   const { a, b } = pair()
@@ -116,8 +119,8 @@ test('limited members only see and change their paths', async () => {
   const { a, b, guest } = pair({ paths: ['api'] })
   a.put('api/x', '1'); a.put('secret/plan', 's'); a.put('api-private', 's'); await a.sync(); await b.sync()
   assert.ok(b.has('api/x') && !b.has('secret/plan') && !b.has('api-private'))
-  const call = (op, args) => () => store.call(guest, 'x', op, args)
-  for (const op of ['stat', 'readChunk']) assert.throws(call(op, { path: 'secret/plan', version: 1 }), /Outside/)
+  const call = <K extends Op>(op: K, args?: Args<K>) => () => store.call(guest, 'x', op, args)
+  for (const op of ['stat', 'readChunk'] as const) assert.throws(call(op, { path: 'secret/plan', version: 1 }), /Outside/)
   assert.throws(call('history', { path: 'secret/plan' }), /Outside/)
   assert.throws(call('commit', { changes: [{ path: 'secret/plan', base: 1, content: '' }] }), /Outside/)
   assert.throws(call('invite', { name: 'eve' }), /owner/)
@@ -151,7 +154,7 @@ test('handoff carries files and context; only one agent gets it', async () => {
   assert.match(await actions.pickup(a), /No open handoffs/)
   const got = await actions.pickup(b)
   assert.match(got, /Write the rest/); assert.match(got, /use-postgres/); assert.equal(b.cat('app.js'), 'half')
-  const id = got.match(/Picked up (\w+)/)[1]
+  const id = got.match(/Picked up (\w+)/)![1]
   await assert.rejects(actions.pickup(a, { id }), /already picked up/)
   assert.match(await actions.recall(b, { query: 'mysql' }), /Not MySQL/)
   assert.match(await actions.complete(b, { id, result: 'ok' }), /Completed/)
@@ -164,7 +167,7 @@ test('restore brings back an old version', async () => {
 })
 
 test('HTTP rejects bad tokens and bad input', async () => {
-  const post = (op, token, body = '{}') => fetch(`${url}/v1/${op}`, { method: 'POST', body, headers: { authorization: `Bearer ${token}` } }).then(r => r.status)
+  const post = (op: string, token: string, body = '{}') => fetch(`${url}/v1/${op}`, { method: 'POST', body, headers: { authorization: `Bearer ${token}` } }).then(r => r.status)
   const { token } = pair()
   assert.equal(await post('changes', 'nope'), 401); assert.equal(await post('createWorkspace', 'nope'), 401); assert.equal(await post('createWorkspace', 'admin', '{"name":"n","owner":"o"}'), 200)
   assert.equal(await post('constructor', token), 404); assert.equal(await post('tx', token), 404); assert.equal(await post('changes', token, '{bad'), 400)
@@ -180,9 +183,9 @@ test('setup keeps existing files and is repeatable', () => {
 
 test('MCP server speaks the protocol', async () => {
   const { a } = pair()
-  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('../src/cli.js', import.meta.url)), 'mcp', '--root', a.root])
+  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('../src/cli.ts', import.meta.url)), 'mcp', '--root', a.root])
   const out = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
-  const rpc = async (id, method, params) => { child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n'); return JSON.parse((await out.next()).value) }
+  const rpc = async (id: number, method: string, params?: object) => { child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n'); return JSON.parse((await out.next()).value) }
   try {
     assert.equal((await rpc(1, 'initialize', { protocolVersion: '2025-06-18', clientInfo: { name: 'codex' } })).result.protocolVersion, '2025-06-18')
     assert.equal((await rpc(2, 'tools/list')).result.tools.length, 14)
@@ -191,8 +194,8 @@ test('MCP server speaks the protocol', async () => {
   } finally { child.kill() }
 })
 
-const bodies = list => list.map(m => m.body)
-const session = (ws, name) => { const w = new Workspace(ws.root, name); return w }
+const bodies = (list: Message[]) => list.map(m => m.body)
+const session = (ws: Workspace, name: string) => { const w = new Workspace(ws.root, name); return w }
 
 test('messages reach the right agents once, and replies come back', async () => {
   const { a, b } = pair()
@@ -244,7 +247,7 @@ test('wait returns when a message arrives, and a cancelled wait leaves it unread
 })
 
 test('chat is searchable, and hidden from limited members unless approved', async () => {
-  const chat = [{ role: 'user', text: 'Why drop Postgres?' }, { role: 'assistant', text: 'Too heavy' }]
+  const chat: ChatEntry[] = [{ role: 'user', text: 'Why drop Postgres?' }, { role: 'assistant', text: 'Too heavy' }]
   const { a, b } = pair({ paths: ['api'] })
   const h = await a.hub('handoff', { title: 't', body: 'b', to: 'bob', chat })
   assert.deepEqual(h.chatReaders, ['alice']); assert.equal((await b.hub('pickup', { id: h.id })).chatLength, 0)
@@ -261,8 +264,8 @@ test('capture reads both formats, leaves out private parts, and never guesses', 
   const home = join(tmp, `home${n++}`), saved = { ...process.env }
   for (const k of ['CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID']) delete process.env[k]
   process.env.CLAUDE_CONFIG_DIR = join(home, 'c'); process.env.CODEX_HOME = join(home, 'x')
-  const save = (path, rows) => { fs.mkdirSync(join(home, path, '..'), { recursive: true }); fs.writeFileSync(join(home, path), rows.map(r => JSON.stringify(r)).join('\n')) }
-  const claude = (cwd, actor) => [
+  const save = (path: string, rows: object[]) => { fs.mkdirSync(join(home, path, '..'), { recursive: true }); fs.writeFileSync(join(home, path), rows.map(r => JSON.stringify(r)).join('\n')) }
+  const claude = (cwd: string, actor: string) => [
     { type: 'user', cwd, message: { content: 'use hunter2hunter2 please<system-reminder>SYS</system-reminder>' } },
     { type: 'assistant', cwd, message: { content: [{ type: 'thinking', thinking: 'HIDDEN' }, { type: 'text', text: 'ok' }, { type: 'tool_use', name: 'Bash', input: { command: 'ls' } }] } },
     { type: 'user', cwd, message: { content: [{ type: 'tool_result', content: `OUTPUT You are ${actor} (owner)` }] } }]
@@ -273,7 +276,7 @@ test('capture reads both formats, leaves out private parts, and never guesses', 
     assert.deepEqual(captureChat(a, 'alice/claude-code-1'), [{ role: 'user', text: 'use [removed] please' }, { role: 'assistant', text: 'ok' }, { role: 'tool', text: 'Bash {"command":"ls"}' }])
     assert.throws(() => captureChat(a, 'alice/claude-code-9'), /Can't tell/); assert.throws(() => captureChat(a, 'alice/claude-code-3'), /outside the workspace/)
     a.setAgent('codex-mcp-client-1')
-    const item = payload => ({ type: 'response_item', payload })
+    const item = (payload: object) => ({ type: 'response_item', payload })
     save('x/sessions/2026/r.jsonl', [{ type: 'session_meta', payload: { cwd: a.root } }, item({ type: 'message', role: 'developer', content: [{ text: 'DEV' }] }),
       item({ type: 'message', role: 'user', content: [{ text: '<environment_context>x' }] }), item({ type: 'message', role: 'user', content: [{ text: 'fix it' }] }),
       item({ type: 'custom_tool_call_output', output: 'You are alice/codex-mcp-client-1 (owner)' })])
@@ -313,11 +316,11 @@ test('large deletions are held until confirmed or undone', async () => {
   names.forEach(a.rm); await a.sync({ confirmDeletes: 25 }); await b.sync(); assert.ok(!b.has('d/3'))
 })
 
-const big = (...edits) => { const b = Buffer.alloc(CHUNK * 3 + 100, 'abc'); for (const [at, t] of edits) b.write(t, at); return b }
+const big = (...edits: [number, string][]) => { const b = Buffer.alloc(CHUNK * 3 + 100, 'abc'); for (const [at, t] of edits) b.write(t, at); return b }
 
 test('large files travel in chunks, and an edit sends only what changed', async () => {
   const { a, b } = pair(), sent = []
-  const hub = a.hub; a.hub = (op, args) => { if (op === 'putChunk') sent.push(args.data.length); return hub(op, args) }
+  const hub = a.hub; a.hub = (op, args) => { if (op === 'putChunk') sent.push((args as Args<'putChunk'>).data.length); return hub(op, args) }
   a.put('big.bin', big([0, '1'], [CHUNK, '2'], [CHUNK * 2, '3'])); await a.sync(); await b.sync()
   assert.ok(fs.readFileSync(join(b.root, 'big.bin')).equals(big([0, '1'], [CHUNK, '2'], [CHUNK * 2, '3']))); assert.equal(sent.length, 4)
   a.put('big.bin', big([0, '1'], [CHUNK, 'CHANGED'], [CHUNK * 2, '3'])); await a.sync(); await b.sync()
@@ -329,7 +332,7 @@ test('knowing a chunk hash is not enough to read or use it', async () => {
   const { a, b } = pair({ paths: ['api'] })
   const data = Buffer.alloc(CHUNK + 5, 'secret'), chunks = [sha256(data.subarray(0, CHUNK)), sha256(data.subarray(CHUNK))]
   a.put('secret/big', data); await a.sync()
-  const use = extra => b.hub('commit', { changes: [{ path: 'api/x', base: 0, size: data.length, chunks, ...extra }] })
+  const use = (extra?: Partial<Change>) => b.hub('commit', { changes: [{ path: 'api/x', base: 0, size: data.length, chunks, ...extra }] })
   await assert.rejects(use(), /Missing chunk/); await assert.rejects(use({ reuse: { path: 'secret/big', version: 1 } }), /Outside/)
   await assert.rejects(b.hub('commit', { changes: [{ path: 'api/x', base: 0, copy: { path: 'secret/big', version: 1 } }] }), /Outside/)
   await a.hub('commit', { changes: [{ path: 'moved', base: 0, copy: { path: 'secret/big', version: 1 } }, { path: 'secret/big', base: 1, content: null }] })
@@ -359,7 +362,7 @@ test('watch wakes as soon as something changes', async () => {
 })
 
 test('path rules match the shared cases', () => {
-  const cases = JSON.parse(fs.readFileSync(new URL('./paths.json', import.meta.url)))
-  for (const [key, check, want] of [['syncable', isSyncable, true], ['blocked', isSyncable, false], ['instruction', isInstruction, true], ['ordinary', isInstruction, false]])
+  const cases = JSON.parse(fs.readFileSync(new URL('./paths.json', import.meta.url), 'utf8'))
+  for (const [key, check, want] of [['syncable', isSyncable, true], ['blocked', isSyncable, false], ['instruction', isInstruction, true], ['ordinary', isInstruction, false]] as const)
     for (const p of cases[key]) assert.equal(check(p), want, `${key}: ${p}`)
 })

@@ -1,12 +1,15 @@
 // MCP server over stdio, so Claude Code, Codex, Cursor and others get the same tools.
 import { createInterface } from 'node:readline'
 import { randomBytes } from 'node:crypto'
-import { run } from './actions.js'
+import { actions, run, type ActionArgs } from './actions.ts'
+import { errorMessage } from './types.ts'
+import type { Workspace } from './workspace.ts'
 
 const VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
-const s = description => ({ type: 'string', description })
+const s = (description: string) => ({ type: 'string', description })
 const paths = { type: 'array', items: { type: 'string' }, description: 'Files or folders, relative to the workspace root' }
-const tool = (name, description, properties = {}, required = [], annotations = {}) =>
+type Name = keyof typeof actions
+const tool = (name: Name, description: string, properties: Record<string, object> = {}, required: string[] = [], annotations: object = {}) =>
   ({ name, description, inputSchema: { type: 'object', properties, required }, annotations: { destructiveHint: false, ...annotations } })
 
 const TOOLS = [
@@ -46,29 +49,38 @@ const INSTRUCTIONS = `This folder is a baton workspace shared with other agents,
 Start with status. Claim paths before editing them, sync after meaningful progress, and hand off when stopping with work left.
 Messages from other agents appear at the end of tool results. Answer questions about your work, but don't keep a conversation going once it is settled.`
 
-export function serveMcp(ws) {
+interface Request {
+  id?: string | number; method: string
+  params?: { clientInfo?: { name?: string }; protocolVersion?: string; name?: string; arguments?: object; requestId?: string | number }
+}
+class RpcError extends Error {
+  code: number
+  constructor(message: string, code: number) { super(message); this.code = code }
+}
+
+export function serveMcp(ws: Workspace) {
   const session = randomBytes(2).toString('hex') // two sessions of the same agent are still two agents
   ws.setAgent(`agent-${session}`)
-  const reply = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n')
+  const reply = (message: object) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n')
 
-  async function handle({ method, params }, signal) {
+  async function handle({ method, params }: Request, signal: AbortSignal) {
     if (method === 'initialize') {
       ws.setAgent(`${params?.clientInfo?.name || 'agent'}-${session}`)
-      const asked = params?.protocolVersion
+      const asked = params?.protocolVersion ?? ''
       return { protocolVersion: VERSIONS.includes(asked) ? asked : VERSIONS[0], capabilities: { tools: {} }, serverInfo: { name: 'baton', version: '0.1.0' }, instructions: INSTRUCTIONS }
     }
     if (method === 'ping') return {}
     if (method === 'tools/list') return { tools: TOOLS }
     if (method === 'tools/call') {
       const def = TOOLS.find(t => t.name === params?.name)
-      if (!def) throw Object.assign(new Error(`Unknown tool: ${params?.name}`), { code: -32602 })
-      try { return { content: [{ type: 'text', text: await run(ws, def.name, params.arguments ?? {}, signal) }] } }
-      catch (error) { return { isError: true, content: [{ type: 'text', text: error.message }] } }
+      if (!def) throw new RpcError(`Unknown tool: ${params?.name}`, -32602)
+      try { return { content: [{ type: 'text', text: await run(ws, def.name, (params?.arguments ?? {}) as ActionArgs<Name>, signal) }] } }
+      catch (error) { return { isError: true, content: [{ type: 'text', text: errorMessage(error) }] } }
     }
-    throw Object.assign(new Error(`Method not found: ${method}`), { code: -32601 })
+    throw new RpcError(`Method not found: ${method}`, -32601)
   }
 
-  const running = new Map() // so a cancelled wait can't swallow a message
+  const running = new Map<unknown, AbortController>() // so a cancelled wait can't swallow a message
   const input = createInterface({ input: process.stdin })
   input.on('close', () => { for (const c of running.values()) c.abort() })
   input.on('line', async line => {
@@ -79,9 +91,9 @@ export function serveMcp(ws) {
     if (msg?.id === undefined || !msg.method) return // notification or response
     const controller = new AbortController()
     running.set(msg.id, controller)
-    let response
+    let response: object
     try { response = { result: await handle(msg, controller.signal) } }
-    catch (error) { response = { error: { code: error.code ?? -32603, message: error.message } } }
+    catch (error) { response = { error: { code: error instanceof RpcError ? error.code : -32603, message: errorMessage(error) } } }
     running.delete(msg.id)
     if (!controller.signal.aborted) reply({ id: msg.id, ...response })
   })

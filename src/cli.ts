@@ -1,17 +1,19 @@
 #!/usr/bin/env -S node --disable-warning=ExperimentalWarning
 import * as fs from 'node:fs'
 import { randomBytes } from 'node:crypto'
+import type { AddressInfo } from 'node:net'
 import { basename, resolve } from 'node:path'
 import { homedir, userInfo } from 'node:os'
 import { parseArgs } from 'node:util'
-import { sha256 } from './content.js'
-import { Store } from './store.js'
-import { Workspace, findRoot, localHubFile, post } from './workspace.js'
-import { run, describeSync } from './actions.js'
-import { createHub } from './server.js'
-import { serveMcp } from './mcp.js'
-import { setup } from './setup.js'
-import { findDrive, listDrives, mount, runDrive, unmount } from './mount.js'
+import { sha256 } from './content.ts'
+import { Store } from './store.ts'
+import { Workspace, createWorkspace, findRoot, localHubFile, post, type Config } from './workspace.ts'
+import { actions, run, describeSync, type ActionArgs } from './actions.ts'
+import { createHub } from './server.ts'
+import { serveMcp } from './mcp.ts'
+import { setup } from './setup.ts'
+import { findDrive, listDrives, mount, runDrive, unmount } from './mount.ts'
+import { errorMessage } from './types.ts'
 
 const HELP = `baton: a shared workspace that any agent can pick up
 
@@ -48,38 +50,42 @@ Work
   baton log PATH                        Versions of a file
   baton restore PATH VERSION            Bring back an old version`
 
-const string = { type: 'string' }, boolean = { type: 'boolean' }
+const string = { type: 'string' } as const, boolean = { type: 'boolean' } as const
 const { values: o, positionals: [cmd, ...rest] } = parseArgs({
   allowPositionals: true,
   options: { name: string, hub: string, url: string, paths: string, 'read-only': boolean, port: string, host: string, next: string, done: string, notes: string,
     to: string, force: boolean, result: string, note: string, minutes: string, content: string, root: string, 'with-chat': boolean, instructions: boolean, 'confirm-deletes': string, 'undo-deletes': boolean, 'chat-for-limited': boolean, from: string, about: string, 'reply-to': string, recent: boolean, seconds: string, help: { type: 'boolean', short: 'h' } },
 })
 const open = () => new Workspace(o.root ?? findRoot())
-const need = (value, what) => { if (!value) throw new Error(`Missing ${what}. See: baton --help`); return value }
+const number = (value: string | undefined) => value ? Number(value) : undefined
+const need = <T>(value: T | undefined | null | '' | 0, what: string): T => { if (!value) throw new Error(`Missing ${what}. See: baton --help`); return value }
 const memberName = () => userInfo().username.replace(/[^\w.-]/g, '-')
-const cleanUrl = url => {
+const cleanUrl = (url: string | URL) => {
   const u = new URL(url)
   if (!/^https?:$/.test(u.protocol)) throw new Error('The hub URL must start with http:// or https://')
   if (u.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(u.hostname)) console.error('Warning: this hub uses plain http, so the token and files travel unencrypted.')
   return u.origin + u.pathname.replace(/\/+$/, '')
 }
-const readInvite = text => {
+const readInvite = (text: string): Config => {
   const url = new URL(text), token = url.hash.slice(1)
   if (!token) throw new Error('That invite has no token. Quote it in your shell: "https://...#..."')
   url.hash = ''
   return { hub: cleanUrl(url), token }
 }
-const report = did => { for (const line of did) console.log(`  ${line}`) }
+const report = (did: string[]) => { for (const line of did) console.log(`  ${line}`) }
 
-const commands = {
+/** Commands that are the same as an agent's tools. The arguments are checked before the workspace is opened. */
+const act = async <K extends keyof typeof actions>(name: K, args: ActionArgs<K>) => console.log(await run(open(), name, args))
+
+const commands: Record<string, () => unknown> = {
   async init() {
     const root = process.cwd()
     if (fs.existsSync('.baton/config.json')) throw new Error('This folder is already a workspace')
     const name = o.name ?? basename(root), owner = memberName()
-    let hub = 'local', created
+    let hub = 'local', created: { token: string }
     if (o.hub) {
       hub = cleanUrl(o.hub)
-      created = await post(hub, need(process.env.BATON_ADMIN_TOKEN, 'BATON_ADMIN_TOKEN'), 'createWorkspace', { name, owner })
+      created = await createWorkspace(hub, need(process.env.BATON_ADMIN_TOKEN, 'BATON_ADMIN_TOKEN'), name, owner)
     } else {
       const store = new Store(localHubFile())
       created = store.createWorkspace(name, owner)
@@ -94,7 +100,7 @@ const commands = {
   async join() {
     const { hub, token } = readInvite(need(rest[0], 'invite'))
     const me = await post(hub, token, 'whoami')
-    const root = resolve(rest[1] ?? me.workspace.replace(/[^\w.-]/g, '-').replace(/^\.+/, '') ?? 'workspace')
+    const root = resolve(rest[1] ?? (me.workspace.replace(/[^\w.-]/g, '-').replace(/^\.+/, '') || 'workspace'))
     if (fs.existsSync(resolve(root, '.baton/config.json'))) throw new Error(`${root} is already a workspace`)
     fs.mkdirSync(root, { recursive: true })
     const ws = Workspace.create(root, { hub, token })
@@ -104,7 +110,7 @@ const commands = {
   },
 
   async mount() {
-    const invited = /^https?:/.test(rest[0] ?? ''), config = invited ? readInvite(rest[0]) : open().config
+    const invited = /^https?:/.test(rest[0] ?? ''), config: Config = invited ? readInvite(rest[0]) : open().config
     if (config.drive) throw new Error('This folder is already a mounted drive')
     const name = invited ? null : (await open().hub('whoami')).workspace
     const at = rest[invited ? 1 : 0] ?? resolve(homedir(), 'Baton', (name ?? (await post(config.hub, config.token, 'whoami')).workspace).replace(/[^\w.-]/g, '-').replace(/^\.+/, '') || 'drive')
@@ -133,7 +139,7 @@ const commands = {
     const ws = open()
     const url = cleanUrl(o.url ?? (ws.config.hub === 'local' ? 'http://127.0.0.1:7777' : ws.config.hub))
     const paths = o.paths?.split(',').map(p => p.trim()).filter(Boolean)
-    if (o.paths !== undefined && !paths.length) throw new Error('--paths is empty') // never silently widen to full access
+    if (paths && !paths.length) throw new Error('--paths is empty') // never silently widen to full access
     const { name, token, replaced } = await ws.hub('invite', { name: need(rest[0], 'name'), paths, readOnly: o['read-only'], instructions: o.instructions })
     console.log(`${replaced ? `${name}'s old invite no longer works. New one` : `Invite for ${name}`} (${o['read-only'] ? 'read' : 'read and write'}, ${paths ? paths.join(', ') : 'everything'}):\n\n  baton join "${url}#${token}"\n\nIt contains their access token, so send it privately.`)
     if (ws.config.hub === 'local' && !o.url) console.log('It only works on this machine, while `baton serve` is running. For others, pass --url with an address they can reach.')
@@ -152,7 +158,7 @@ const commands = {
     setInterval(() => store.collectGarbage(), 3600_000)
     server.on('error', error => { console.error(error.message); process.exit(1) })
     server.listen(port, host, () => {
-      console.log(`Hub running at http://${host}:${server.address().port} (data in ${localHubFile()})`)
+      console.log(`Hub running at http://${host}:${(server.address() as AddressInfo).port} (data in ${localHubFile()})`)
       if (!process.env.BATON_ADMIN_TOKEN && !givenHash) console.log(`Admin token for creating workspaces remotely, valid for this run: ${adminToken}`)
     })
   },
@@ -161,7 +167,7 @@ const commands = {
   async watch() {
     const ws = open()
     if (ws.config.drive) throw new Error('A mounted drive already syncs by itself')
-    let running, again, last
+    let running = false, again = false, last = ''
     const sync = async () => {
       if (running) { again = true; return }
       running = true
@@ -169,7 +175,7 @@ const commands = {
         const text = describeSync(await ws.sync())
         if (text !== last && text !== 'Already up to date.') console.log(`${new Date().toLocaleTimeString()} ${text}`)
         last = text
-      } catch (error) { if (error.message !== last) console.error(last = error.message) }
+      } catch (error) { if (errorMessage(error) !== last) console.error(last = errorMessage(error)) }
       running = false
       if (again) { again = false; sync() }
     }
@@ -188,32 +194,28 @@ const commands = {
     const version = Number(need(rest[1], 'version').replace(/^v/, ''))
     console.log(describeSync(await open().restore(need(rest[0], 'path'), version)))
   },
-}
 
-const actionArgs = {
-  status: () => ({}),
-  sync: () => ({ confirm_deletes: o['confirm-deletes'] && Number(o['confirm-deletes']), undo_deletes: o['undo-deletes'] }),
-  handoff: () => ({ title: need(rest.join(' '), 'title'), done: o.done, next: need(o.next, '--next'), notes: o.notes, to: o.to,
+  status: () => act('status', {}),
+  sync: () => act('sync', { confirm_deletes: number(o['confirm-deletes']), undo_deletes: o['undo-deletes'] }),
+  handoff: () => act('handoff', { title: need(rest.join(' '), 'title'), done: o.done, next: need(o.next, '--next'), notes: o.notes, to: o.to,
     include_chat: o['with-chat'], chat_for_limited_members: o['chat-for-limited'] }),
-  pickup: () => ({ id: rest[0], force: o.force }),
-  complete: () => ({ id: need(rest[0], 'handoff id'), result: need(o.result, '--result') }),
-  claim: () => ({ paths: need(rest.length && rest, 'path'), note: o.note, minutes: o.minutes && Number(o.minutes) }),
-  release: () => ({ paths: rest }),
-  remember: () => ({ title: need(rest.join(' '), 'title'), content: need(o.content, '--content') }),
-  recall: () => ({ query: rest.join(' ') }),
-  skill: () => ({ name: rest[0] }),
-  chat: () => ({ id: need(rest[0], 'handoff id'), query: rest.slice(1).join(' '), from: o.from && Number(o.from) }),
-  send: () => o['reply-to']
+  pickup: () => act('pickup', { id: rest[0], force: o.force }),
+  complete: () => act('complete', { id: need(rest[0], 'handoff id'), result: need(o.result, '--result') }),
+  claim: () => act('claim', { paths: need(rest.length && rest, 'path'), note: o.note, minutes: number(o.minutes) }),
+  release: () => act('release', { paths: rest }),
+  remember: () => act('remember', { title: need(rest.join(' '), 'title'), content: need(o.content, '--content') }),
+  recall: () => act('recall', { query: rest.join(' ') }),
+  skill: () => act('skill', { name: rest[0] }),
+  chat: () => act('chat_history', { id: need(rest[0], 'handoff id'), query: rest.slice(1).join(' '), from: number(o.from) }),
+  send: () => act('send', o['reply-to']
     ? { reply_to: Number(o['reply-to']), message: need(rest.join(' '), 'message'), about: o.about }
-    : { to: need(rest[0], 'recipient'), message: need(rest.slice(1).join(' '), 'message'), about: o.about },
-  inbox: () => ({ recent: o.recent }), wait: () => ({ seconds: o.seconds && Number(o.seconds) }),
+    : { to: need(rest[0], 'recipient'), message: need(rest.slice(1).join(' '), 'message'), about: o.about }),
+  inbox: () => act('inbox', { recent: o.recent }),
+  wait: () => act('wait', { seconds: number(o.seconds) }),
 }
-
-const actionNames = { chat: 'chat_history' }
 
 try {
   if (!cmd || o.help || cmd === 'help') console.log(HELP)
   else if (Object.hasOwn(commands, cmd)) await commands[cmd]()
-  else if (Object.hasOwn(actionArgs, cmd)) { const args = actionArgs[cmd](); console.log(await run(open(), actionNames[cmd] ?? cmd, args)) }
   else throw new Error(`Unknown command: ${cmd}. See: baton --help`)
-} catch (error) { console.error(error.message); process.exitCode = 1 }
+} catch (error) { console.error(errorMessage(error)); process.exitCode = 1 }

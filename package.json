@@ -4,8 +4,19 @@
   "private": true,
   "description": "A shared, versioned workspace that any coding agent can pick up",
   "type": "module",
-  "bin": { "baton": "src/cli.js" },
-  "engines": { "node": ">=22.13" },
+  "bin": {
+    "baton": "src/cli.ts"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
   "scripts": {
-    "build:drive": "cargo build --release --manifest-path drive/Cargo.toml", "test": "node --disable-warning=ExperimentalWarning --test --test-concurrency=4 test/*.test.js" }
+    "check": "tsc",
+    "build:drive": "cargo build --release --manifest-path drive/Cargo.toml",
+    "test": "node --disable-warning=ExperimentalWarning --test --test-concurrency=4 test/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "^7.1.2"
+  }
 }
