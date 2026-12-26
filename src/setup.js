@@ -29,7 +29,8 @@ export function setup(root) {
   const append = (path, text, marker) => {
     const old = read(path)
     if (old?.includes(marker)) return
-    fs.writeFileSync(join(root, path), old ? `${old.trimEnd()}\n\n${text}` : text)
+    try { fs.writeFileSync(join(root, path), old ? `${old.trimEnd()}\n\n${text}` : text) }
+    catch (e) { if (e.code !== 'EACCES') throw e; did.push(`left ${path} alone (only the owner can change it)`); return }
     did.push(`${old === null ? 'created' : 'added to'} ${path}`)
   }
 

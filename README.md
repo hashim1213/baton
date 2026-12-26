@@ -16,6 +16,25 @@ Codex only loads the tools in folders you trust, so accept its trust prompt the 
 
 Then tell one agent "hand this off to codex" and the other "pick up the handoff".
 
+## Mount it as a drive (macOS)
+
+```sh
+npm run build:drive                       # once; needs Rust
+baton mount                               # the workspace you're in, at ~/Baton/<name>
+baton mount "https://hub...#<token>"      # or straight from an invite
+baton mounts                              # what's mounted, and anything not shared yet
+baton unmount ~/Baton/<name>
+```
+
+- Files show at full size and download when opened, in 4 MB pieces. Small files are fetched ahead so searching is quick. The cache is limited to 10 GB.
+- Saves go to your disk first and are shared about a second later. Changes from elsewhere appear in about a second.
+- If the hub is unreachable you can keep editing, and changes go out when it's back. Files you haven't opened before can't be read until then.
+- `.git`, `node_modules`, `.env` and other private files stay on this Mac, as do symlinks and empty folders.
+- Changing part of a large file sends only the changed pieces, but downloads the whole file first.
+- This is an early version. Keep a separate copy of anything important.
+
+On Linux and in cloud sandboxes, use a synced folder with `baton watch`.
+
 ## Share it
 
 Run the hub somewhere both sides can reach, behind HTTPS (a reverse proxy or tunnel):
@@ -43,6 +62,7 @@ To keep files flowing without waiting for an agent to sync, run `baton watch`. C
 ## Security
 
 - `.gitignore` and `.batonignore` are respected. `.env` files, private keys and agent or editor config (`.claude`, `.codex`, `.mcp.json`, `.vscode`) are never synced. Secrets written in other files are.
+- A mounted drive is served by a small file server that only this Mac can reach, but other user accounts on the Mac could find its address with the `mount` command and read it. Don't mount sensitive workspaces on a Mac you share.
 - Each member has their own token. The hub sets their name, so they can't pose as another member; the agent name after the slash is self-reported.
 - Only the owner can change files that instruct agents (`AGENTS.md`, `CLAUDE.md`, skills, `.github` and similar). `baton invite NAME --instructions` allows someone else to. Shared memory stays writable by everyone, so treat it as information, not orders.
 - Members limited with `--paths` can't see other files, claims or activity, and see only handoffs addressed to them by member name. Shared memory and skills are included only if you list `.agents`.

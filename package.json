@@ -6,5 +6,6 @@
   "type": "module",
   "bin": { "baton": "src/cli.js" },
   "engines": { "node": ">=22.13" },
-  "scripts": { "test": "node --disable-warning=ExperimentalWarning --test test/*.test.js" }
+  "scripts": {
+    "build:drive": "cargo build --release --manifest-path drive/Cargo.toml", "test": "node --disable-warning=ExperimentalWarning --test --test-concurrency=4 test/*.test.js" }
 }

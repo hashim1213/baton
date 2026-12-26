@@ -6,6 +6,7 @@ import { homedir } from 'node:os'
 import { dirname, join, parse, resolve } from 'node:path'
 import { CHUNK, contentHash, hashFile, sha256 } from './content.js'
 import { Store, HubError } from './store.js'
+import { askDrive, isRunning, readStatus } from './mount.js'
 import { isSyncable, isInstruction, inScope } from './paths.js'
 
 const BATCH_BYTES = 8 * 1024 * 1024, BATCH_FILES = 500, HOLD_DELETES_OVER = 20
@@ -172,6 +173,26 @@ export class Workspace {
     try { return await fn() } finally { fs.rmSync(lock, { force: true }) }
   }
 
+  /** On a mounted drive, syncing happens by itself. This waits until everything written so far is shared. */
+  async settleDrive({ confirmDeletes, undoDeletes }) {
+    const dir = this.config.drive, read = () => readStatus(dir)
+    if (!isRunning(read())) throw new Error('This drive is not mounted. Run `baton mounts` to check it.')
+    if (confirmDeletes !== undefined || undoDeletes) askDrive(dir, { confirmDeletes, undoDeletes })
+    const { role } = await this.hub('whoami'), before = new Set(read().unsaved)
+    let status
+    for (let i = 0; i < 100; i++) {
+      await sleep(i < 5 ? 100 : 300)
+      status = read() ?? status
+      for (const p of status.unsaved) before.add(p)
+      const stuck = new Set([...status.held, ...status.problems.map(p => p.path)])
+      if (i >= 4 && (status.error || status.unsaved.every(p => stuck.has(p)))) break
+    }
+    if (status.error) throw new Error(`Your changes are saved on this machine but not shared yet: ${status.error}`)
+    const left = new Set(status.unsaved)
+    return { pulled: [], pushed: [...before].filter(p => !left.has(p)).sort(), merged: [], conflicts: [], held: status.held, readOnly: role === 'reader',
+      skipped: [...status.problems.map(p => `${p.path} (${p.problem})`), ...status.unsaved.filter(p => !status.held.includes(p)).map(p => `${p} (still sending)`)] }
+  }
+
   loadState() {
     try { return JSON.parse(fs.readFileSync(this.meta('state.json'), 'utf8')) }
     catch (e) { if (e.code === 'ENOENT') return { seq: 0, files: {}, stats: {} }; throw e }
@@ -179,6 +200,7 @@ export class Workspace {
 
   /** confirmDeletes: how many held deletions the user approved. undoDeletes: bring those files back instead. */
   sync({ confirmDeletes, undoDeletes = false } = {}) {
+    if (this.config.drive) return this.settleDrive({ confirmDeletes, undoDeletes })
     return this.locked(async () => {
       const report = { pulled: [], pushed: [], merged: [], conflicts: [], skipped: [], held: [], readOnly: false }
       const state = this.loadState()

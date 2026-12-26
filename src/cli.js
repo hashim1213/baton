@@ -2,7 +2,7 @@
 import * as fs from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import { basename, resolve } from 'node:path'
-import { userInfo } from 'node:os'
+import { homedir, userInfo } from 'node:os'
 import { parseArgs } from 'node:util'
 import { Store } from './store.js'
 import { Workspace, findRoot, localHubFile, post } from './workspace.js'
@@ -10,6 +10,7 @@ import { run, describeSync } from './actions.js'
 import { createHub } from './server.js'
 import { serveMcp } from './mcp.js'
 import { setup } from './setup.js'
+import { findDrive, listDrives, mount, runDrive, unmount } from './mount.js'
 
 const HELP = `baton: a shared workspace that any agent can pick up
 
@@ -20,6 +21,11 @@ Set up
   baton join INVITE [folder]            Join from another machine or company
   baton members | revoke NAME
   baton serve [--port 7777] [--host 127.0.0.1]
+
+Mounted drive (macOS): files download when opened, and changes sync by themselves
+  baton mount [INVITE] [folder]         Without an invite, mounts the workspace you are in
+  baton mounts                          Drives, and anything not shared yet
+  baton unmount [folder]
 
 Work
   baton status | sync | watch
@@ -56,6 +62,12 @@ const cleanUrl = url => {
   if (u.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(u.hostname)) console.error('Warning: this hub uses plain http, so the token and files travel unencrypted.')
   return u.origin + u.pathname.replace(/\/+$/, '')
 }
+const readInvite = text => {
+  const url = new URL(text), token = url.hash.slice(1)
+  if (!token) throw new Error('That invite has no token. Quote it in your shell: "https://...#..."')
+  url.hash = ''
+  return { hub: cleanUrl(url), token }
+}
 const report = did => { for (const line of did) console.log(`  ${line}`) }
 
 const commands = {
@@ -79,11 +91,7 @@ const commands = {
   },
 
   async join() {
-    const url = new URL(need(rest[0], 'invite'))
-    const token = url.hash.slice(1)
-    if (!token) throw new Error('That invite has no token. Quote it in your shell: baton join "https://...#..."')
-    url.hash = ''
-    const hub = cleanUrl(url)
+    const { hub, token } = readInvite(need(rest[0], 'invite'))
     const me = await post(hub, token, 'whoami')
     const root = resolve(rest[1] ?? me.workspace.replace(/[^\w.-]/g, '-').replace(/^\.+/, '') ?? 'workspace')
     if (fs.existsSync(resolve(root, '.baton/config.json'))) throw new Error(`${root} is already a workspace`)
@@ -93,6 +101,32 @@ const commands = {
     console.log(`Joined "${me.workspace}" as ${me.member} in ${root}\n${describeSync(pulled)}`)
     report(setup(ws.root))
   },
+
+  async mount() {
+    const invited = /^https?:/.test(rest[0] ?? ''), config = invited ? readInvite(rest[0]) : open().config
+    if (config.drive) throw new Error('This folder is already a mounted drive')
+    const name = invited ? null : (await open().hub('whoami')).workspace
+    const at = rest[invited ? 1 : 0] ?? resolve(homedir(), 'Baton', (name ?? (await post(config.hub, config.token, 'whoami')).workspace).replace(/[^\w.-]/g, '-').replace(/^\.+/, '') || 'drive')
+    const { mountpoint, stateDir, me } = await mount(config, at)
+    const ws = Workspace.create(mountpoint, { hub: config.hub, token: config.token, drive: stateDir })
+    console.log(`"${me.workspace}" is mounted at ${mountpoint}`)
+    if (me.role !== 'reader') report(setup(ws.root))
+  },
+  async mounts() {
+    const drives = listDrives()
+    if (!drives.length) console.log('No drives.')
+    for (const d of drives) {
+      console.log(`${d.mountpoint}\t${d.state}${d.unsaved.length ? `, ${d.unsaved.length} not shared yet` : ''}`)
+      if (d.error) console.log(`  ${d.error}`)
+      if (d.held.length) console.log(`  ${d.held.length} deletions are waiting for you. In that folder: baton sync --confirm-deletes ${d.held.length}, or baton sync --undo-deletes`)
+      for (const p of d.problems) console.log(`  ${p.path}: ${p.problem}`)
+    }
+  },
+  async unmount() {
+    const left = await unmount(findDrive(rest[0] ?? '.'))
+    console.log(`Unmounted.${left?.unsaved.length ? ` ${left.unsaved.length} changes were not shared yet. They're kept on this machine and go out the next time you mount it.` : ''}`)
+  },
+  'run-drive': runDrive,
 
   async invite() {
     const ws = open()
@@ -114,7 +148,7 @@ const commands = {
     setInterval(() => store.collectGarbage(), 3600_000)
     server.on('error', error => { console.error(error.message); process.exit(1) })
     server.listen(port, host, () => {
-      console.log(`Hub running at http://${host}:${port} (data in ${localHubFile()})`)
+      console.log(`Hub running at http://${host}:${server.address().port} (data in ${localHubFile()})`)
       if (!process.env.BATON_ADMIN_TOKEN) console.log(`Admin token for creating workspaces remotely, valid for this run: ${adminToken}`)
     })
   },
@@ -122,6 +156,7 @@ const commands = {
 
   async watch() {
     const ws = open()
+    if (ws.config.drive) throw new Error('A mounted drive already syncs by itself')
     let running, again, last
     const sync = async () => {
       if (running) { again = true; return }

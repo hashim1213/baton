@@ -13,7 +13,7 @@ import { actions, run } from '../src/actions.js'
 import { captureChat, redact } from '../src/chat.js'
 import { setup } from '../src/setup.js'
 import { CHUNK, contentHash, sha256 } from '../src/content.js'
-import { isSyncable } from '../src/paths.js'
+import { isInstruction, isSyncable } from '../src/paths.js'
 
 let tmp, store, server, url, n = 0
 before(async () => {
@@ -356,4 +356,10 @@ test('watch wakes as soon as something changes', async () => {
   const following = b.follow(() => { woke++ }, stop.signal)
   await new Promise(r => setTimeout(r, 300)); b.put('mine', 'x'); await new Promise(r => setTimeout(r, 1500))
   assert.ok(woke > 0); stop.abort(); await following
+})
+
+test('path rules match the shared cases', () => {
+  const cases = JSON.parse(fs.readFileSync(new URL('./paths.json', import.meta.url)))
+  for (const [key, check, want] of [['syncable', isSyncable, true], ['blocked', isSyncable, false], ['instruction', isInstruction, true], ['ordinary', isInstruction, false]])
+    for (const p of cases[key]) assert.equal(check(p), want, `${key}: ${p}`)
 })
