@@ -41,6 +41,7 @@ export function describeSync(r) {
   if (r.pushed.length) out.push(`Pushed ${r.pushed.length}: ${list(r.pushed)}`)
   if (r.merged.length) out.push(`Merged both sides' edits in: ${list(r.merged)}`)
   for (const c of r.conflicts) out.push(`CONFLICT in ${c.path}: it now has the version from ${c.theirs}; yours is saved at ${c.yours}. Combine them, then delete the copy.`)
+  if (r.held.length) out.push(`HELD: ${r.held.length} files were deleted here, which may be a mistake, so they were not deleted for others: ${list(r.held)}. Ask your user. To delete them for everyone, sync with confirm_deletes ${r.held.length} (baton sync --confirm-deletes ${r.held.length}). To bring them back: baton sync --undo-deletes.`)
   if (r.skipped.length) out.push(`Not synced: ${list(r.skipped)}`)
   if (r.readOnly) out.push('Your access is read-only, so local edits were not shared.')
   return out.join('\n') || 'Already up to date.'
@@ -58,7 +59,7 @@ export async function run(ws, name, args, signal) {
 }
 
 export const actions = {
-  async sync(ws) { return describeSync(await ws.sync()) },
+  async sync(ws, { confirm_deletes, undo_deletes } = {}) { return describeSync(await ws.sync({ confirmDeletes: confirm_deletes, undoDeletes: undo_deletes === true })) },
 
   async status(ws) {
     const synced = await ws.sync()

@@ -15,13 +15,15 @@ const HELP = `baton: a shared workspace that any agent can pick up
 
 Set up
   baton init [--name N] [--hub URL]     Share this folder (local hub by default; a remote hub needs BATON_ADMIN_TOKEN)
-  baton invite NAME [--paths a,b] [--read-only] [--url URL]
+  baton invite NAME [--paths a,b] [--read-only] [--instructions] [--url URL]
+                                        --instructions lets them change AGENTS.md, skills and similar
   baton join INVITE [folder]            Join from another machine or company
   baton members | revoke NAME
   baton serve [--port 7777] [--host 127.0.0.1]
 
 Work
   baton status | sync | watch
+  baton sync --confirm-deletes N | --undo-deletes    Settle a large deletion that was held
   baton handoff TITLE --next "..." [--done "..."] [--notes "..."] [--to NAME]
                 [--with-chat] [--chat-for-limited]   Attach this Claude Code or Codex conversation
   baton chat ID [WORDS...] [--from N]   Read a handoff's conversation
@@ -43,7 +45,7 @@ const string = { type: 'string' }, boolean = { type: 'boolean' }
 const { values: o, positionals: [cmd, ...rest] } = parseArgs({
   allowPositionals: true,
   options: { name: string, hub: string, url: string, paths: string, 'read-only': boolean, port: string, host: string, next: string, done: string, notes: string,
-    to: string, force: boolean, result: string, note: string, minutes: string, content: string, root: string, 'with-chat': boolean, 'chat-for-limited': boolean, from: string, about: string, 'reply-to': string, recent: boolean, seconds: string, help: { type: 'boolean', short: 'h' } },
+    to: string, force: boolean, result: string, note: string, minutes: string, content: string, root: string, 'with-chat': boolean, instructions: boolean, 'confirm-deletes': string, 'undo-deletes': boolean, 'chat-for-limited': boolean, from: string, about: string, 'reply-to': string, recent: boolean, seconds: string, help: { type: 'boolean', short: 'h' } },
 })
 const open = () => new Workspace(o.root ?? findRoot())
 const need = (value, what) => { if (!value) throw new Error(`Missing ${what}. See: baton --help`); return value }
@@ -97,11 +99,11 @@ const commands = {
     const url = cleanUrl(o.url ?? (ws.config.hub === 'local' ? 'http://127.0.0.1:7777' : ws.config.hub))
     const paths = o.paths?.split(',').map(p => p.trim()).filter(Boolean)
     if (o.paths !== undefined && !paths.length) throw new Error('--paths is empty') // never silently widen to full access
-    const { name, token, replaced } = await ws.hub('invite', { name: need(rest[0], 'name'), paths, readOnly: o['read-only'] })
+    const { name, token, replaced } = await ws.hub('invite', { name: need(rest[0], 'name'), paths, readOnly: o['read-only'], instructions: o.instructions })
     console.log(`${replaced ? `${name}'s old invite no longer works. New one` : `Invite for ${name}`} (${o['read-only'] ? 'read' : 'read and write'}, ${paths ? paths.join(', ') : 'everything'}):\n\n  baton join "${url}#${token}"\n\nIt contains their access token, so send it privately.`)
     if (ws.config.hub === 'local' && !o.url) console.log('It only works on this machine, while `baton serve` is running. For others, pass --url with an address they can reach.')
   },
-  async members() { for (const m of await open().hub('members')) console.log(`${m.name}\t${m.role}\t${m.scope?.join(', ') ?? 'everything'}`) },
+  async members() { for (const m of await open().hub('members')) console.log(`${m.name}\t${m.role}\t${m.scope?.join(', ') ?? 'everything'}${m.instructions ? '\tcan change instructions' : ''}`) },
   async revoke() { await open().hub('revoke', { name: need(rest[0], 'name') }); console.log(`${rest[0]} no longer has access. Files they already synced stay on their machine.`) },
 
   async serve() {
@@ -140,7 +142,8 @@ const commands = {
 }
 
 const actionArgs = {
-  status: () => ({}), sync: () => ({}),
+  status: () => ({}),
+  sync: () => ({ confirm_deletes: o['confirm-deletes'] && Number(o['confirm-deletes']), undo_deletes: o['undo-deletes'] }),
   handoff: () => ({ title: need(rest.join(' '), 'title'), done: o.done, next: need(o.next, '--next'), notes: o.notes, to: o.to,
     include_chat: o['with-chat'], chat_for_limited_members: o['chat-for-limited'] }),
   pickup: () => ({ id: rest[0], force: o.force }),

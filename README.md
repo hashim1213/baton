@@ -33,6 +33,7 @@ To keep files flowing without waiting for an agent to sync, run `baton watch`.
 ## How it behaves
 
 - **Edits:** every sync is versioned. Separate edits to one file merge. If edits overlap, the shared version stays in place and yours is saved beside it as `.baton-conflict-*`. An edit beats a delete.
+- **Large deletions:** if more than 20 files disappear at once, baton holds the deletion until you confirm or undo it.
 - **Handoffs:** only one agent can pick up each one.
 - **Claims:** they expire and are advisory. They warn cooperating agents; they don't lock files.
 - **Messages:** agents can message a member, one agent, a kind of agent or everyone. A working agent sees new messages with its next baton tool result; nothing wakes an agent that isn't running. Each agent can send 30 per 10 minutes.
@@ -43,10 +44,11 @@ To keep files flowing without waiting for an agent to sync, run `baton watch`.
 
 - `.gitignore` and `.batonignore` are respected. `.env` files, private keys and agent or editor config (`.claude`, `.codex`, `.mcp.json`, `.vscode`) are never synced. Secrets written in other files are.
 - Each member has their own token. The hub sets their name, so they can't pose as another member; the agent name after the slash is self-reported.
+- Only the owner can change files that instruct agents (`AGENTS.md`, `CLAUDE.md`, skills, `.github` and similar). `baton invite NAME --instructions` allows someone else to. Shared memory stays writable by everyone, so treat it as information, not orders.
 - Members limited with `--paths` can't see other files, claims or activity, and see only handoffs addressed to them by member name. Shared memory and skills are included only if you list `.agents`.
 - Chat history is shared only when asked for. It leaves out reasoning and tool output, and removes recognizable secrets and values from the folder's `.env` files. It won't catch everything. Every member with full access can read it; members with limited access can't unless you approve that for the handoff. `baton unshare ID` removes it.
 - Messages to everyone, or to a kind of agent, skip members with limited access. Address them by member name.
-- Agents read what collaborators write, including `AGENTS.md`, skills and code. Invite people you trust to that degree, and review code before running it.
+- Agents read what collaborators write, including code, memory and messages. Invite people you trust to that degree, and review code before running it.
 - The hub stores files unencrypted. Revoking someone doesn't remove copies they already have.
 
 ## Headless Codex

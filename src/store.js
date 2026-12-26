@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { createHash, randomBytes } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { isSyncable, inScope, overlaps, cleanDir } from './paths.js'
+import { isSyncable, isInstruction, inScope, overlaps, cleanDir } from './paths.js'
 
 export const MAX_FILE = 10 * 1024 * 1024
 const MAX_CHAT = 6_000_000, MINUTE = 60_000
@@ -18,7 +18,7 @@ export class HubError extends Error {
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS workspaces(id TEXT PRIMARY KEY, name TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS members(ws TEXT, name TEXT, token_hash TEXT UNIQUE, role TEXT NOT NULL, scope TEXT, PRIMARY KEY(ws, name));
+CREATE TABLE IF NOT EXISTS members(ws TEXT, name TEXT, token_hash TEXT UNIQUE, role TEXT NOT NULL, scope TEXT, instructions INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(ws, name));
 CREATE TABLE IF NOT EXISTS blobs(hash TEXT PRIMARY KEY, data BLOB NOT NULL);
 -- id = sha256 of the content, plus "x" if executable; NULL = deleted.
 CREATE TABLE IF NOT EXISTS files(ws TEXT, path TEXT, version INTEGER, id TEXT, seq INTEGER, actor TEXT, at INTEGER, PRIMARY KEY(ws, path));
@@ -52,6 +52,7 @@ export class Store {
     this.db = new DatabaseSync(file)
     this.db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;')
     this.db.exec(SCHEMA)
+    if (!this.all('PRAGMA table_info(members)').some(c => c.name === 'instructions')) this.db.exec('ALTER TABLE members ADD COLUMN instructions INTEGER NOT NULL DEFAULT 0')
   }
   close() { this.db.close() }
   get(sql, ...args) { return this.db.prepare(sql).get(...args) }
@@ -70,7 +71,7 @@ export class Store {
     const token = randomBytes(24).toString('base64url')
     this.tx(() => {
       this.run('INSERT INTO workspaces(id, name) VALUES(?, ?)', ws, str(name, 'name'))
-      this.run('INSERT INTO members VALUES(?, ?, ?, ?, NULL)', ws, memberName(owner), sha256(token), 'owner')
+      this.run('INSERT INTO members VALUES(?, ?, ?, ?, NULL, 1)', ws, memberName(owner), sha256(token), 'owner')
     })
     return { ws, token }
   }
@@ -80,7 +81,7 @@ export class Store {
     const m = token && this.get('SELECT * FROM members WHERE token_hash = ?', sha256(token))
     if (!m) throw new HubError('Invalid or revoked token', 401)
     const label = String(agent || 'agent').replace(/[^\w.-]/g, '-').slice(0, 64)
-    return { ws: m.ws, member: m.name, role: m.role, scope: m.scope ? JSON.parse(m.scope) : null, agent: label, actor: `${m.name}/${label}` }
+    return { ws: m.ws, member: m.name, role: m.role, scope: m.scope ? JSON.parse(m.scope) : null, instructions: !!m.instructions, agent: label, actor: `${m.name}/${label}` }
   }
 
   /** Single entry point for local and HTTP callers, so permissions are checked in one place. */
@@ -103,13 +104,13 @@ export class Store {
     return { ...ctx, workspace: name }
   }
 
-  invite(ctx, { name, readOnly, paths }) {
+  invite(ctx, { name, readOnly, paths, instructions = false }) {
     memberName(name)
     const existing = this.get('SELECT role FROM members WHERE ws = ? AND name = ?', ctx.ws, name)
     if (existing?.role === 'owner') throw new HubError('That name belongs to the workspace owner')
     const scope = paths?.length ? JSON.stringify(paths.map(cleanDir)) : null
     const token = randomBytes(24).toString('base64url')
-    this.run('INSERT OR REPLACE INTO members VALUES(?, ?, ?, ?, ?)', ctx.ws, name, sha256(token), readOnly ? 'reader' : 'writer', scope)
+    this.run('INSERT OR REPLACE INTO members VALUES(?, ?, ?, ?, ?, ?)', ctx.ws, name, sha256(token), readOnly ? 'reader' : 'writer', scope, instructions ? 1 : 0)
     return { ws: ctx.ws, name, token, replaced: !!existing }
   }
   revoke(ctx, { name }) {
@@ -120,8 +121,8 @@ export class Store {
     return { revoked: name }
   }
   members(ctx) {
-    return this.all('SELECT name, role, scope FROM members WHERE ws = ? ORDER BY name', ctx.ws)
-      .map(m => ({ ...m, scope: m.scope ? JSON.parse(m.scope) : null }))
+    return this.all('SELECT name, role, scope, instructions FROM members WHERE ws = ? ORDER BY name', ctx.ws)
+      .map(m => ({ ...m, scope: m.scope ? JSON.parse(m.scope) : null, instructions: !!m.instructions }))
   }
 
   // --- files --------------------------------------------------------------
@@ -147,6 +148,7 @@ export class Store {
     const prepared = changes.map(({ path, base, content, executable }) => {
       if (!isSyncable(path)) throw new HubError(`This path can't be shared: ${path}`)
       if (!inScope(path, ctx.scope)) throw new HubError(`Outside your access: ${path}`, 403)
+      if (isInstruction(path) && !ctx.instructions) throw new HubError(`Only the owner can change agent instructions: ${path}`, 403)
       if (content == null) return { path, base, id: null }
       const data = Buffer.from(content, 'base64')
       if (data.length > MAX_FILE) throw new HubError(`File is over 10 MB: ${path}`, 413)

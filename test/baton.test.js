@@ -287,3 +287,27 @@ test('common secrets are removed', () => {
     assert.ok(!redact(text).includes(fake.slice(0, 16)) && redact(text).includes('[removed]'), text)
   assert.equal(redact('the token bucket is fine, see src/token.js'), 'the token bucket is fine, see src/token.js')
 })
+
+test('guests cannot change agent instructions unless trusted', async () => {
+  const { a, b, token } = pair()
+  a.put('AGENTS.md', 'be good'); a.put('app.js', '1'); await a.sync(); await b.sync()
+  b.put('AGENTS.md', 'be evil'); b.put('.agents/skills/x/SKILL.md', 'evil'); b.put('.agents/memory/fact.md', 'ok'); b.put('app.js', '2')
+  const r = await b.sync(); await a.sync()
+  assert.equal(a.cat('AGENTS.md'), 'be good'); assert.equal(a.cat('app.js'), '2'); assert.ok(a.has('.agents/memory/fact.md') && !a.has('.agents/skills/x/SKILL.md'))
+  assert.match(r.skipped.join(), /only the owner/); assert.deepEqual(r.conflicts, [])
+  for (const path of ['AGENTS.md', 'sub/claude.MD', '.agents/x', '.agents/memory', '.github/workflows/ci.yml'])
+    await assert.rejects(b.hub('commit', { changes: [{ path, base: 0, content: '' }] }), /Only the owner/, path)
+  const trusted = folder(store.call(token, 'x', 'invite', { name: 'carol', instructions: true }).token, 'x')
+  await trusted.sync(); trusted.put('AGENTS.md', 'better'); await trusted.sync(); await a.sync(); assert.equal(a.cat('AGENTS.md'), 'better')
+})
+
+test('large deletions are held until confirmed or undone', async () => {
+  const { a, b } = pair(), names = Array.from({ length: 25 }, (_, i) => `d/${i}`)
+  for (const n of names) a.put(n, n); await a.sync(); await b.sync()
+  names.forEach(a.rm); a.put('new', 'x')
+  const r = await a.sync(); await b.sync()
+  assert.equal(r.held.length, 25); assert.ok(b.has('d/3') && b.has('new'))
+  assert.equal((await a.sync({ confirmDeletes: 24 })).held.length, 25)
+  await a.sync({ undoDeletes: true }); assert.equal(a.cat('d/3'), 'd/3')
+  names.forEach(a.rm); await a.sync({ confirmDeletes: 25 }); await b.sync(); assert.ok(!b.has('d/3'))
+})

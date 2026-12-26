@@ -5,9 +5,9 @@ import * as fs from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, parse, resolve } from 'node:path'
 import { Store, HubError, MAX_FILE, sha256 } from './store.js'
-import { isSyncable, inScope } from './paths.js'
+import { isSyncable, isInstruction, inScope } from './paths.js'
 
-const BATCH_BYTES = 8 * 1024 * 1024, BATCH_FILES = 500
+const BATCH_BYTES = 8 * 1024 * 1024, BATCH_FILES = 500, HOLD_DELETES_OVER = 20
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 export const localHubFile = () => join(process.env.BATON_HOME || join(homedir(), '.baton'), 'hub.db')
 
@@ -154,16 +154,17 @@ export class Workspace {
     catch (e) { if (e.code === 'ENOENT') return { seq: 0, files: {}, stats: {} }; throw e }
   }
 
-  sync() {
+  /** confirmDeletes: how many held deletions the user approved. undoDeletes: bring those files back instead. */
+  sync({ confirmDeletes, undoDeletes = false } = {}) {
     return this.locked(async () => {
-      const report = { pulled: [], pushed: [], merged: [], conflicts: [], skipped: [], readOnly: false }
+      const report = { pulled: [], pushed: [], merged: [], conflicts: [], skipped: [], held: [], readOnly: false }
       const state = this.loadState()
-      const { role, scope } = await this.hub('whoami')
+      const { role, scope, instructions } = await this.hub('whoami')
       try {
         for (let attempt = 0; attempt < 6; attempt++) {
           await this.pull(state, scope, report)
           if (role === 'reader') { report.readOnly = true; break }
-          if (await this.push(state, scope, report)) break
+          if (await this.push(state, { scope, instructions, confirmDeletes, undoDeletes }, report)) break
           if (attempt === 5) throw new Error('Files kept changing on the hub during sync; try again')
         }
       } finally { writeAtomic(this.meta('state.json'), JSON.stringify(state)) }
@@ -231,11 +232,30 @@ export class Workspace {
   }
 
   /** Returns false if someone else committed first and we need to pull again. */
-  async push(state, scope, report) {
+  async push(state, { scope, instructions, confirmDeletes, undoDeletes }, report) {
     const { local, skipped } = this.scan(state, scope)
     for (const line of skipped.values()) if (!report.skipped.includes(line)) report.skipped.push(line)
-    const paths = [...new Set([...Object.keys(local), ...Object.keys(state.files)])]
+    let paths = [...new Set([...Object.keys(local), ...Object.keys(state.files)])]
       .filter(p => !skipped.has(p) && inScope(p, scope) && (local[p] ?? null) !== (state.files[p]?.id ?? null))
+
+    if (!instructions) {
+      for (const p of paths.filter(isInstruction)) {
+        const line = `${p} (only the owner can change agent instructions; your version stays on this machine)`
+        if (!report.skipped.includes(line)) report.skipped.push(line)
+      }
+      paths = paths.filter(p => !isInstruction(p))
+    }
+    // A big wipe is more often a mistake than a wish, so it waits for a person.
+    const deletes = paths.filter(p => !local[p])
+    report.held = []
+    if (undoDeletes) {
+      for (const path of deletes) {
+        const { version, id } = state.files[path]
+        this.write(path, Buffer.from((await this.hub('read', { path, version })).content, 'base64'), id)
+        report.pulled.push(path)
+      }
+    } else if (deletes.length > HOLD_DELETES_OVER && confirmDeletes !== deletes.length) report.held = deletes
+    if (undoDeletes || report.held.length) paths = paths.filter(p => local[p])
 
     let batch = [], bytes = 0
     const flush = async () => {

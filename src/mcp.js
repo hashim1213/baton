@@ -11,7 +11,10 @@ const tool = (name, description, properties = {}, required = [], annotations = {
 
 const TOOLS = [
   tool('status', 'Sync, then show handoffs waiting, what other agents are working on, shared memory, skills and recent activity. Call this first.'),
-  tool('sync', "Get other agents' latest files and share yours."),
+  tool('sync', "Get other agents' latest files and share yours.", {
+    confirm_deletes: { type: 'number', description: 'Approve a held mass deletion by its exact file count. Only if your user confirmed it.' },
+    undo_deletes: { type: 'boolean', description: 'Bring back files whose deletion was held' },
+  }),
   tool('pickup', 'Take over work another agent handed off. Without an id, takes the oldest open handoff meant for you.',
     { id: s('Handoff id'), force: { type: 'boolean', description: 'Take over from an agent that has stopped. Only if the user confirms.' } }),
   tool('handoff', 'Pass your work to the next agent. Syncs files and releases your claims. The next agent sees only this and the files, so be specific.', {
