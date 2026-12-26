@@ -1,0 +1,10 @@
+{
+  "name": "baton",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A shared, versioned workspace that any coding agent can pick up",
+  "type": "module",
+  "bin": { "baton": "src/cli.js" },
+  "engines": { "node": ">=22.13" },
+  "scripts": { "test": "node --disable-warning=ExperimentalWarning --test test/*.test.js" }
+}

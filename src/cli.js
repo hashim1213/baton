@@ -1,0 +1,167 @@
+#!/usr/bin/env -S node --disable-warning=ExperimentalWarning
+import * as fs from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { basename, resolve } from 'node:path'
+import { userInfo } from 'node:os'
+import { parseArgs } from 'node:util'
+import { Store } from './store.js'
+import { Workspace, findRoot, localHubFile, post } from './workspace.js'
+import { run, describeSync } from './actions.js'
+import { createHub } from './server.js'
+import { serveMcp } from './mcp.js'
+import { setup } from './setup.js'
+
+const HELP = `baton: a shared workspace that any agent can pick up
+
+Set up
+  baton init [--name N] [--hub URL]     Share this folder (local hub by default; a remote hub needs BATON_ADMIN_TOKEN)
+  baton invite NAME [--paths a,b] [--read-only] [--url URL]
+  baton join INVITE [folder]            Join from another machine or company
+  baton members | revoke NAME
+  baton serve [--port 7777] [--host 127.0.0.1]
+
+Work
+  baton status | sync | watch
+  baton handoff TITLE --next "..." [--done "..."] [--notes "..."] [--to NAME]
+                [--with-chat] [--chat-for-limited]   Attach this Claude Code or Codex conversation
+  baton chat ID [WORDS...] [--from N]   Read a handoff's conversation
+  baton unshare ID                      Remove it
+  baton pickup [ID] [--force]
+  baton complete ID --result "..."
+  baton claim PATH... [--note "..."] [--minutes 30]
+  baton release [PATH...]
+  baton remember TITLE --content "..."
+  baton recall [WORDS...]
+  baton skill [NAME]
+  baton send NAME|everyone "MESSAGE" [--about PATH]   or: baton send --reply-to N "MESSAGE"
+  baton inbox [--recent]
+  baton wait [--seconds 45]
+  baton log PATH                        Versions of a file
+  baton restore PATH VERSION            Bring back an old version`
+
+const string = { type: 'string' }, boolean = { type: 'boolean' }
+const { values: o, positionals: [cmd, ...rest] } = parseArgs({
+  allowPositionals: true,
+  options: { name: string, hub: string, url: string, paths: string, 'read-only': boolean, port: string, host: string, next: string, done: string, notes: string,
+    to: string, force: boolean, result: string, note: string, minutes: string, content: string, root: string, 'with-chat': boolean, 'chat-for-limited': boolean, from: string, about: string, 'reply-to': string, recent: boolean, seconds: string, help: { type: 'boolean', short: 'h' } },
+})
+const open = () => new Workspace(o.root ?? findRoot())
+const need = (value, what) => { if (!value) throw new Error(`Missing ${what}. See: baton --help`); return value }
+const memberName = () => userInfo().username.replace(/[^\w.-]/g, '-')
+const cleanUrl = url => {
+  const u = new URL(url)
+  if (!/^https?:$/.test(u.protocol)) throw new Error('The hub URL must start with http:// or https://')
+  if (u.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(u.hostname)) console.error('Warning: this hub uses plain http, so the token and files travel unencrypted.')
+  return u.origin + u.pathname.replace(/\/+$/, '')
+}
+const report = did => { for (const line of did) console.log(`  ${line}`) }
+
+const commands = {
+  async init() {
+    const root = process.cwd()
+    if (fs.existsSync('.baton/config.json')) throw new Error('This folder is already a workspace')
+    const name = o.name ?? basename(root), owner = memberName()
+    let hub = 'local', created
+    if (o.hub) {
+      hub = cleanUrl(o.hub)
+      created = await post(hub, need(process.env.BATON_ADMIN_TOKEN, 'BATON_ADMIN_TOKEN'), 'createWorkspace', { name, owner })
+    } else {
+      const store = new Store(localHubFile())
+      created = store.createWorkspace(name, owner)
+      store.close()
+    }
+    const ws = Workspace.create(root, { hub, token: created.token })
+    console.log(`Workspace "${name}" is ready.`)
+    report(setup(ws.root))
+    console.log(describeSync(await ws.sync()))
+  },
+
+  async join() {
+    const url = new URL(need(rest[0], 'invite'))
+    const token = url.hash.slice(1)
+    if (!token) throw new Error('That invite has no token. Quote it in your shell: baton join "https://...#..."')
+    url.hash = ''
+    const hub = cleanUrl(url)
+    const me = await post(hub, token, 'whoami')
+    const root = resolve(rest[1] ?? me.workspace.replace(/[^\w.-]/g, '-').replace(/^\.+/, '') ?? 'workspace')
+    if (fs.existsSync(resolve(root, '.baton/config.json'))) throw new Error(`${root} is already a workspace`)
+    fs.mkdirSync(root, { recursive: true })
+    const ws = Workspace.create(root, { hub, token })
+    const pulled = await ws.sync()
+    console.log(`Joined "${me.workspace}" as ${me.member} in ${root}\n${describeSync(pulled)}`)
+    report(setup(ws.root))
+  },
+
+  async invite() {
+    const ws = open()
+    const url = cleanUrl(o.url ?? (ws.config.hub === 'local' ? 'http://127.0.0.1:7777' : ws.config.hub))
+    const paths = o.paths?.split(',').map(p => p.trim()).filter(Boolean)
+    if (o.paths !== undefined && !paths.length) throw new Error('--paths is empty') // never silently widen to full access
+    const { name, token, replaced } = await ws.hub('invite', { name: need(rest[0], 'name'), paths, readOnly: o['read-only'] })
+    console.log(`${replaced ? `${name}'s old invite no longer works. New one` : `Invite for ${name}`} (${o['read-only'] ? 'read' : 'read and write'}, ${paths ? paths.join(', ') : 'everything'}):\n\n  baton join "${url}#${token}"\n\nIt contains their access token, so send it privately.`)
+    if (ws.config.hub === 'local' && !o.url) console.log('It only works on this machine, while `baton serve` is running. For others, pass --url with an address they can reach.')
+  },
+  async members() { for (const m of await open().hub('members')) console.log(`${m.name}\t${m.role}\t${m.scope?.join(', ') ?? 'everything'}`) },
+  async revoke() { await open().hub('revoke', { name: need(rest[0], 'name') }); console.log(`${rest[0]} no longer has access. Files they already synced stay on their machine.`) },
+
+  async serve() {
+    const adminToken = process.env.BATON_ADMIN_TOKEN || randomBytes(24).toString('base64url')
+    const port = Number(o.port ?? process.env.PORT ?? 7777), host = o.host ?? '127.0.0.1'
+    const server = createHub(new Store(localHubFile()), { adminToken })
+    server.on('error', error => { console.error(error.message); process.exit(1) })
+    server.listen(port, host, () => {
+      console.log(`Hub running at http://${host}:${port} (data in ${localHubFile()})`)
+      if (!process.env.BATON_ADMIN_TOKEN) console.log(`Admin token for creating workspaces remotely, valid for this run: ${adminToken}`)
+    })
+  },
+  async mcp() { serveMcp(open()) },
+
+  async watch() {
+    const ws = open()
+    console.log('Syncing every 3 seconds. Ctrl-C to stop.')
+    for (let last = ''; ; await new Promise(r => setTimeout(r, 3000))) {
+      let text
+      try { text = describeSync(await ws.sync()) } catch (error) { if (error.status === 401) throw error; text = error.message }
+      if (text !== last && text !== 'Already up to date.') console.log(`${new Date().toLocaleTimeString()} ${text}`)
+      last = text
+    }
+  },
+
+  async unshare() {
+    const { removed } = await open().hub('removeChat', { id: need(rest[0], 'handoff id') })
+    console.log(removed ? 'Chat history removed. Anything already read may have been copied.' : 'That handoff has no chat history.')
+  },
+
+  async log() { for (const v of await open().hub('history', { path: need(rest[0], 'path') })) console.log(`v${v.version}\t${new Date(v.at).toLocaleString()}\t${v.actor}${v.id ? '' : '\tdeleted'}`) },
+  async restore() {
+    const version = Number(need(rest[1], 'version').replace(/^v/, ''))
+    console.log(describeSync(await open().restore(need(rest[0], 'path'), version)))
+  },
+}
+
+const actionArgs = {
+  status: () => ({}), sync: () => ({}),
+  handoff: () => ({ title: need(rest.join(' '), 'title'), done: o.done, next: need(o.next, '--next'), notes: o.notes, to: o.to,
+    include_chat: o['with-chat'], chat_for_limited_members: o['chat-for-limited'] }),
+  pickup: () => ({ id: rest[0], force: o.force }),
+  complete: () => ({ id: need(rest[0], 'handoff id'), result: need(o.result, '--result') }),
+  claim: () => ({ paths: need(rest.length && rest, 'path'), note: o.note, minutes: o.minutes && Number(o.minutes) }),
+  release: () => ({ paths: rest }),
+  remember: () => ({ title: need(rest.join(' '), 'title'), content: need(o.content, '--content') }),
+  recall: () => ({ query: rest.join(' ') }),
+  skill: () => ({ name: rest[0] }),
+  chat: () => ({ id: need(rest[0], 'handoff id'), query: rest.slice(1).join(' '), from: o.from && Number(o.from) }),
+  send: () => o['reply-to']
+    ? { reply_to: Number(o['reply-to']), message: need(rest.join(' '), 'message'), about: o.about }
+    : { to: need(rest[0], 'recipient'), message: need(rest.slice(1).join(' '), 'message'), about: o.about },
+  inbox: () => ({ recent: o.recent }), wait: () => ({ seconds: o.seconds && Number(o.seconds) }),
+}
+
+const actionNames = { chat: 'chat_history' }
+
+try {
+  if (!cmd || o.help || cmd === 'help') console.log(HELP)
+  else if (Object.hasOwn(commands, cmd)) await commands[cmd]()
+  else if (Object.hasOwn(actionArgs, cmd)) { const args = actionArgs[cmd](); console.log(await run(open(), actionNames[cmd] ?? cmd, args)) }
+  else throw new Error(`Unknown command: ${cmd}. See: baton --help`)
+} catch (error) { console.error(error.message); process.exitCode = 1 }

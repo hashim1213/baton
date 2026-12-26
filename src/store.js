@@ -1,0 +1,374 @@
+// The hub: versioned files, claims, handoffs and activity, in one SQLite database.
+// Used in-process for local workspaces and behind HTTP (server.js) for shared ones.
+import { DatabaseSync } from 'node:sqlite'
+import { createHash, randomBytes } from 'node:crypto'
+import { mkdirSync } from 'node:fs'
+import { dirname } from 'node:path'
+import { isSyncable, inScope, overlaps, cleanDir } from './paths.js'
+
+export const MAX_FILE = 10 * 1024 * 1024
+const MAX_CHAT = 6_000_000, MINUTE = 60_000
+const MESSAGE_LIFE = 14 * 24 * 60 * MINUTE, GONE_AFTER = 10 * MINUTE
+const SEND_LIMIT = 30 // per agent per 10 minutes, so two agents can't chat forever
+export const sha256 = data => createHash('sha256').update(data).digest('hex')
+
+export class HubError extends Error {
+  constructor(message, status = 400) { super(message); this.status = status }
+}
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS workspaces(id TEXT PRIMARY KEY, name TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS members(ws TEXT, name TEXT, token_hash TEXT UNIQUE, role TEXT NOT NULL, scope TEXT, PRIMARY KEY(ws, name));
+CREATE TABLE IF NOT EXISTS blobs(hash TEXT PRIMARY KEY, data BLOB NOT NULL);
+-- id = sha256 of the content, plus "x" if executable; NULL = deleted.
+CREATE TABLE IF NOT EXISTS files(ws TEXT, path TEXT, version INTEGER, id TEXT, seq INTEGER, actor TEXT, at INTEGER, PRIMARY KEY(ws, path));
+CREATE INDEX IF NOT EXISTS files_seq ON files(ws, seq);
+CREATE TABLE IF NOT EXISTS versions(ws TEXT, path TEXT, version INTEGER, id TEXT, seq INTEGER, actor TEXT, at INTEGER, PRIMARY KEY(ws, path, version));
+CREATE TABLE IF NOT EXISTS claims(ws TEXT, path TEXT, actor TEXT, note TEXT, until INTEGER, PRIMARY KEY(ws, path));
+CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY, ws TEXT, title TEXT, body TEXT, sender TEXT, recipient TEXT, status TEXT,
+  seq INTEGER, taken_by TEXT, result TEXT, created INTEGER, updated INTEGER);
+CREATE TABLE IF NOT EXISTS events(n INTEGER PRIMARY KEY, ws TEXT, at INTEGER, actor TEXT, kind TEXT, path TEXT, detail TEXT);
+CREATE INDEX IF NOT EXISTS events_ws ON events(ws, n);
+CREATE TABLE IF NOT EXISTS chats(handoff TEXT PRIMARY KEY, ws TEXT, entries TEXT, for_limited INTEGER);
+CREATE TABLE IF NOT EXISTS messages(n INTEGER PRIMARY KEY AUTOINCREMENT, ws TEXT, sender TEXT, recipient TEXT, body TEXT, about TEXT, reply_to INTEGER, at INTEGER);
+CREATE INDEX IF NOT EXISTS messages_ws ON messages(ws, at);
+CREATE TABLE IF NOT EXISTS deliveries(n INTEGER, ws TEXT, actor TEXT, member TEXT, PRIMARY KEY(n, actor));
+CREATE TABLE IF NOT EXISTS sessions(ws TEXT, actor TEXT, since INTEGER, seen INTEGER, PRIMARY KEY(ws, actor));
+`
+
+const str = (value, name, max = 200) => {
+  if (typeof value !== 'string' || !value.trim()) throw new HubError(`${name} is required`)
+  if (value.length > max) throw new HubError(`${name} is too long (max ${max} characters)`)
+  return value.trim()
+}
+const memberName = name => {
+  if (!/^[\w.-]{1,64}$/.test(name ?? '')) throw new HubError('Member names may only use letters, numbers, ".", "_" and "-"')
+  return name
+}
+
+export class Store {
+  constructor(file) {
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+    this.db = new DatabaseSync(file)
+    this.db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;')
+    this.db.exec(SCHEMA)
+  }
+  close() { this.db.close() }
+  get(sql, ...args) { return this.db.prepare(sql).get(...args) }
+  all(sql, ...args) { return this.db.prepare(sql).all(...args) }
+  run(sql, ...args) { return this.db.prepare(sql).run(...args) }
+  tx(fn) {
+    this.db.exec('BEGIN IMMEDIATE')
+    try { const result = fn(); this.db.exec('COMMIT'); return result }
+    catch (error) { this.db.exec('ROLLBACK'); throw error }
+  }
+
+  // --- identity -----------------------------------------------------------
+
+  createWorkspace(name, owner) {
+    const ws = randomBytes(6).toString('hex')
+    const token = randomBytes(24).toString('base64url')
+    this.tx(() => {
+      this.run('INSERT INTO workspaces(id, name) VALUES(?, ?)', ws, str(name, 'name'))
+      this.run('INSERT INTO members VALUES(?, ?, ?, ?, NULL)', ws, memberName(owner), sha256(token), 'owner')
+    })
+    return { ws, token }
+  }
+
+  /** Token -> the identity every operation runs as. Members can't choose their own name or scope. */
+  authenticate(token, agent) {
+    const m = token && this.get('SELECT * FROM members WHERE token_hash = ?', sha256(token))
+    if (!m) throw new HubError('Invalid or revoked token', 401)
+    const label = String(agent || 'agent').replace(/[^\w.-]/g, '-').slice(0, 64)
+    return { ws: m.ws, member: m.name, role: m.role, scope: m.scope ? JSON.parse(m.scope) : null, agent: label, actor: `${m.name}/${label}` }
+  }
+
+  /** Single entry point for local and HTTP callers, so permissions are checked in one place. */
+  call(token, agent, op, args = {}) {
+    const need = Object.hasOwn(OPS, op) && OPS[op]
+    if (!need) throw new HubError(`Unknown operation: ${op}`, 404)
+    const ctx = this.authenticate(token, agent)
+    if (need === 'write' && ctx.role === 'reader') throw new HubError('This token is read-only', 403)
+    if (need === 'owner' && ctx.role !== 'owner') throw new HubError('Only the workspace owner can do that', 403)
+    return this[op](ctx, args)
+  }
+
+  event(ctx, kind, path, detail) {
+    this.run('INSERT INTO events(ws, at, actor, kind, path, detail) VALUES(?, ?, ?, ?, ?, ?)', ctx.ws, Date.now(), ctx.actor, kind, path, detail)
+  }
+  seq(ctx) { return this.get('SELECT seq FROM workspaces WHERE id = ?', ctx.ws).seq }
+
+  whoami(ctx) {
+    const { name } = this.get('SELECT name FROM workspaces WHERE id = ?', ctx.ws)
+    return { ...ctx, workspace: name }
+  }
+
+  invite(ctx, { name, readOnly, paths }) {
+    memberName(name)
+    const existing = this.get('SELECT role FROM members WHERE ws = ? AND name = ?', ctx.ws, name)
+    if (existing?.role === 'owner') throw new HubError('That name belongs to the workspace owner')
+    const scope = paths?.length ? JSON.stringify(paths.map(cleanDir)) : null
+    const token = randomBytes(24).toString('base64url')
+    this.run('INSERT OR REPLACE INTO members VALUES(?, ?, ?, ?, ?)', ctx.ws, name, sha256(token), readOnly ? 'reader' : 'writer', scope)
+    return { ws: ctx.ws, name, token, replaced: !!existing }
+  }
+  revoke(ctx, { name }) {
+    const { changes } = this.run("DELETE FROM members WHERE ws = ? AND name = ? AND role != 'owner'", ctx.ws, memberName(name))
+    if (!changes) throw new HubError(`No such member: ${name}`, 404)
+    this.run('DELETE FROM claims WHERE ws = ? AND substr(actor, 1, ?) = ?', ctx.ws, name.length + 1, name + '/')
+    this.run('DELETE FROM sessions WHERE ws = ? AND substr(actor, 1, ?) = ?', ctx.ws, name.length + 1, name + '/')
+    return { revoked: name }
+  }
+  members(ctx) {
+    return this.all('SELECT name, role, scope FROM members WHERE ws = ? ORDER BY name', ctx.ws)
+      .map(m => ({ ...m, scope: m.scope ? JSON.parse(m.scope) : null }))
+  }
+
+  // --- files --------------------------------------------------------------
+
+  /** Latest state of every visible file changed after `since`. */
+  changes(ctx, { since = 0 }) {
+    const files = this.all('SELECT path, version, id, actor, at FROM files WHERE ws = ? AND seq > ? ORDER BY path', ctx.ws, since)
+    return { seq: this.seq(ctx), files: files.filter(f => inScope(f.path, ctx.scope)) }
+  }
+
+  // Addressed by path + version, never by hash: a hash would let a scoped member probe files outside its scope.
+  read(ctx, { path, version }) {
+    if (!inScope(path, ctx.scope)) throw new HubError(`Outside your access: ${path}`, 403)
+    const row = this.get('SELECT id FROM versions WHERE ws = ? AND path = ? AND version = ?', ctx.ws, path, version)
+    if (!row?.id) throw new HubError(`No content for ${path} at version ${version}`, 404)
+    const { data } = this.get('SELECT data FROM blobs WHERE hash = ?', row.id.slice(0, 64))
+    return { id: row.id, content: Buffer.from(data).toString('base64') }
+  }
+
+  /** All-or-nothing compare-and-swap. Any stale base rejects the whole batch. */
+  commit(ctx, { changes }) {
+    if (!Array.isArray(changes) || !changes.length) throw new HubError('changes is required')
+    const prepared = changes.map(({ path, base, content, executable }) => {
+      if (!isSyncable(path)) throw new HubError(`This path can't be shared: ${path}`)
+      if (!inScope(path, ctx.scope)) throw new HubError(`Outside your access: ${path}`, 403)
+      if (content == null) return { path, base, id: null }
+      const data = Buffer.from(content, 'base64')
+      if (data.length > MAX_FILE) throw new HubError(`File is over 10 MB: ${path}`, 413)
+      const hash = sha256(data)
+      return { path, base, data, hash, id: hash + (executable ? 'x' : '') }
+    })
+    return this.tx(() => {
+      const current = path => this.get('SELECT version FROM files WHERE ws = ? AND path = ?', ctx.ws, path)?.version ?? 0
+      const conflicts = prepared.filter(c => current(c.path) !== c.base).map(c => c.path)
+      if (conflicts.length) return { conflicts }
+      const seq = this.seq(ctx) + 1, at = Date.now()
+      this.run('UPDATE workspaces SET seq = ? WHERE id = ?', seq, ctx.ws)
+      const versions = {}
+      for (const c of prepared) {
+        const version = c.base + 1
+        if (c.data) this.run('INSERT OR IGNORE INTO blobs VALUES(?, ?)', c.hash, c.data)
+        this.run('INSERT INTO versions VALUES(?, ?, ?, ?, ?, ?, ?)', ctx.ws, c.path, version, c.id, seq, ctx.actor, at)
+        this.run('INSERT OR REPLACE INTO files VALUES(?, ?, ?, ?, ?, ?, ?)', ctx.ws, c.path, version, c.id, seq, ctx.actor, at)
+        this.event(ctx, c.id ? (c.base ? 'edited' : 'added') : 'deleted', c.path, `v${version}`)
+        versions[c.path] = version
+      }
+      return { seq, versions }
+    })
+  }
+
+  history(ctx, { path }) {
+    if (!inScope(path, ctx.scope)) throw new HubError(`Outside your access: ${path}`, 403)
+    return this.all('SELECT version, id, actor, at FROM versions WHERE ws = ? AND path = ? ORDER BY version DESC', ctx.ws, path)
+  }
+
+  // --- claims: advisory leases that expire, so a crashed agent can't block others ---
+
+  claim(ctx, { paths, note = '', minutes = 30 }) {
+    if (!Array.isArray(paths) || !paths.length) throw new HubError('paths is required')
+    const wanted = paths.map(cleanDir)
+    const outside = wanted.find(p => !inScope(p, ctx.scope))
+    if (outside) throw new HubError(`Outside your access: ${outside}`, 403)
+    const until = Date.now() + Math.min(Math.max(Number(minutes) || 30, 1), 480) * 60_000
+    return this.tx(() => {
+      const blockedBy = this.activeClaims(ctx).filter(c => c.actor !== ctx.actor && wanted.some(p => overlaps(p, c.path)))
+      // Don't reveal paths or notes beyond the caller's access.
+      if (blockedBy.length) return { ok: false, blockedBy: blockedBy.map(c => inScope(c.path, ctx.scope) ? c : { actor: c.actor, until: c.until }) }
+      for (const path of wanted) {
+        this.run('INSERT OR REPLACE INTO claims VALUES(?, ?, ?, ?, ?)', ctx.ws, path, ctx.actor, String(note).slice(0, 500), until)
+        this.event(ctx, 'claimed', path, String(note).slice(0, 500))
+      }
+      return { ok: true, paths: wanted, until }
+    })
+  }
+  release(ctx, { paths }) {
+    const mine = this.activeClaims(ctx).filter(c => c.actor === ctx.actor && (!paths?.length || paths.map(cleanDir).includes(c.path)))
+    for (const c of mine) this.run('DELETE FROM claims WHERE ws = ? AND path = ? AND actor = ?', ctx.ws, c.path, ctx.actor)
+    return { released: mine.map(c => c.path) }
+  }
+  activeClaims(ctx) {
+    this.run('DELETE FROM claims WHERE ws = ? AND until < ?', ctx.ws, Date.now())
+    return this.all('SELECT path, actor, note, until FROM claims WHERE ws = ? ORDER BY path', ctx.ws)
+  }
+  claims(ctx) { return this.activeClaims(ctx).filter(c => inScope(c.path, ctx.scope)) }
+
+  // --- handoffs -----------------------------------------------------------
+
+  // Members with limited access only see handoffs they sent, took, or were addressed to by member name.
+  canSee(ctx, h) {
+    return !ctx.scope || h.recipient === ctx.member || [h.sender, h.taken_by].some(a => a?.startsWith(ctx.member + '/'))
+  }
+  handoff(ctx, { title, body, to, chat, chatForLimited = false }) {
+    const id = randomBytes(4).toString('hex'), now = Date.now()
+    title = str(title, 'title'); body = str(body, 'body', 50_000)
+    const recipient = to ? str(to, 'to', 64) : null
+    if (chat) {
+      if (!Array.isArray(chat) || !chat.every(e => ['user', 'assistant', 'tool'].includes(e?.role) && typeof e.text === 'string')) throw new HubError('Invalid chat')
+      chat = JSON.stringify(chat.map(({ role, text }) => ({ role, text })))
+      if (chat.length > MAX_CHAT) throw new HubError('Chat is too large', 413)
+    }
+    this.tx(() => {
+      this.run("INSERT INTO handoffs VALUES(?, ?, ?, ?, ?, ?, 'open', ?, NULL, NULL, ?, ?)", id, ctx.ws, title, body, ctx.actor, recipient, this.seq(ctx), now, now)
+      if (chat) this.run('INSERT INTO chats VALUES(?, ?, ?, ?)', id, ctx.ws, chat, chatForLimited ? 1 : 0)
+      this.run('DELETE FROM claims WHERE ws = ? AND actor = ?', ctx.ws, ctx.actor)
+      this.event(ctx, 'handed off', null, `${id}: ${title}`)
+    })
+    return { ...this.findHandoff(ctx, id), chatReaders: chat ? this.chatReaders(ctx, id) : null }
+  }
+  findHandoff(ctx, id) {
+    const h = this.get('SELECT * FROM handoffs WHERE ws = ? AND id = ?', ctx.ws, id ?? '')
+    if (!h || !this.canSee(ctx, h)) throw new HubError(`No such handoff: ${id}`, 404)
+    return h
+  }
+  handoffs(ctx, { all = false } = {}) {
+    return this.all("SELECT * FROM handoffs WHERE ws = ? AND (? OR status != 'done') ORDER BY created DESC LIMIT 100", ctx.ws, all ? 1 : 0)
+      .filter(h => this.canSee(ctx, h))
+  }
+  /** Atomic: when two agents race for the same handoff, exactly one gets it. */
+  pickup(ctx, { id, force = false }) {
+    return this.tx(() => {
+      const forMe = h => !h.recipient || h.recipient === ctx.member || ctx.agent.startsWith(h.recipient)
+      const h = id ? this.findHandoff(ctx, id) : this.handoffs(ctx).filter(h => h.status === 'open' && forMe(h)).at(-1)
+      if (!h) return { handoff: null }
+      if (h.status === 'done') throw new HubError(`Handoff ${h.id} is already done`, 409)
+      if (h.status === 'taken' && h.taken_by !== ctx.actor && !force)
+        throw new HubError(`Handoff ${h.id} was already picked up by ${h.taken_by}. Use force to take it over if that agent has stopped.`, 409)
+      this.run("UPDATE handoffs SET status = 'taken', taken_by = ?, updated = ? WHERE id = ?", ctx.actor, Date.now(), h.id)
+      this.event(ctx, 'picked up', null, `${h.id}: ${h.title}`)
+      return { handoff: this.findHandoff(ctx, h.id), chatLength: this.openChat(ctx, h)?.length ?? 0 }
+    })
+  }
+  complete(ctx, { id, result = '' }) {
+    return this.tx(() => {
+      const h = this.findHandoff(ctx, id)
+      if (h.status !== 'taken' || h.taken_by.split('/')[0] !== ctx.member) throw new HubError(`Pick up handoff ${id} before completing it`, 409)
+      this.run("UPDATE handoffs SET status = 'done', result = ?, updated = ? WHERE id = ?", String(result).slice(0, 50_000), Date.now(), id)
+      this.event(ctx, 'completed', null, `${id}: ${h.title}`)
+      return this.findHandoff(ctx, id)
+    })
+  }
+
+  // --- chat history attached to a handoff ----------------------------------
+
+  /** Members with limited access need the sender's explicit approval, on top of seeing the handoff. */
+  openChat(ctx, h) {
+    const chat = this.get('SELECT entries, for_limited FROM chats WHERE ws = ? AND handoff = ?', ctx.ws, h.id)
+    return chat && (!ctx.scope || chat.for_limited || h.sender.startsWith(ctx.member + '/')) ? JSON.parse(chat.entries) : null
+  }
+  chatReaders(ctx, id) {
+    const h = this.findHandoff(ctx, id)
+    return this.all('SELECT name, scope FROM members WHERE ws = ? ORDER BY name', ctx.ws)
+      .map(m => ({ member: m.name, scope: m.scope && JSON.parse(m.scope) }))
+      .filter(m => this.canSee({ ...ctx, ...m }, h) && this.openChat({ ...ctx, ...m }, h)).map(m => m.member)
+  }
+  chat(ctx, { id, query, from }) {
+    const entries = this.openChat(ctx, this.findHandoff(ctx, id))
+    if (!entries) throw new HubError(`Handoff ${id} has no chat history you can read`, 404)
+    const all = entries.map((e, i) => ({ n: i + 1, ...e }))
+    const words = String(query ?? '').toLowerCase().split(/\s+/).filter(Boolean)
+    if (words.length) {
+      const hits = all.filter(e => words.every(w => e.text.toLowerCase().includes(w)))
+      return { total: all.length, matches: hits.length, entries: hits.slice(0, 15) }
+    }
+    const start = from === undefined ? Math.max(0, all.length - 20) : Math.max(0, Math.trunc(Number(from) || 1) - 1)
+    return { total: all.length, entries: all.slice(start, start + 20) }
+  }
+  removeChat(ctx, { id }) {
+    const h = this.findHandoff(ctx, id)
+    if (ctx.role !== 'owner' && !h.sender.startsWith(ctx.member + '/')) throw new HubError('Only the sender or the workspace owner can remove a chat', 403)
+    return { removed: !!this.run('DELETE FROM chats WHERE ws = ? AND handoff = ?', ctx.ws, id).changes }
+  }
+
+  // --- messages -----------------------------------------------------------
+
+  /** Recipient is null (everyone), a member, one session ("member/agent-1a2b"), or a kind of agent ("codex"). */
+  addressed(ctx, m) {
+    if (m.sender === ctx.actor) return false
+    if (m.recipient === ctx.member || m.recipient === ctx.actor) return true
+    if (m.recipient?.includes('/')) {
+      // That session has ended: let the same member's other agents have it instead of losing it.
+      if (!m.recipient.startsWith(ctx.member + '/')) return false
+      const target = this.get('SELECT seen FROM sessions WHERE ws = ? AND actor = ?', ctx.ws, m.recipient)
+      return !target || target.seen < Date.now() - GONE_AFTER
+    }
+    // As with handoffs, members with limited access only get what is addressed to them by name.
+    return !ctx.scope && (m.recipient === null || ctx.agent.startsWith(m.recipient))
+  }
+  touch(ctx) {
+    const now = Date.now()
+    this.run('INSERT INTO sessions VALUES(?, ?, ?, ?) ON CONFLICT(ws, actor) DO UPDATE SET seen = excluded.seen', ctx.ws, ctx.actor, now, now)
+  }
+  send(ctx, { to, message, about, replyTo }) {
+    const body = str(message, 'message', 10_000), now = Date.now()
+    return this.tx(() => {
+      this.touch(ctx)
+      const { sent } = this.get('SELECT count(*) AS sent FROM messages WHERE ws = ? AND sender = ? AND at > ?', ctx.ws, ctx.actor, now - 10 * MINUTE)
+      if (sent >= SEND_LIMIT) throw new HubError('Too many messages in the last 10 minutes. Check with your user before continuing.', 429)
+      let recipient
+      if (replyTo !== undefined) {
+        const m = this.get('SELECT * FROM messages WHERE ws = ? AND n = ?', ctx.ws, Number(replyTo))
+        if (!m || !this.canRead(ctx, m)) throw new HubError(`No such message: ${replyTo}`, 404)
+        recipient = m.sender === ctx.actor ? m.recipient : m.sender
+      } else {
+        recipient = str(to, 'to', 130)
+        if (recipient === 'everyone') recipient = null
+        else if (recipient.includes('/') && !this.get('SELECT 1 FROM sessions WHERE ws = ? AND actor = ?', ctx.ws, recipient)) throw new HubError(`No such agent: ${recipient}`, 404)
+      }
+      const { lastInsertRowid } = this.run('INSERT INTO messages(ws, sender, recipient, body, about, reply_to, at) VALUES(?, ?, ?, ?, ?, ?, ?)',
+        ctx.ws, ctx.actor, recipient, body, about ? str(about, 'about', 500) : null, replyTo === undefined ? null : Number(replyTo), now)
+      const isMember = recipient && this.get('SELECT 1 FROM members WHERE ws = ? AND name = ?', ctx.ws, recipient.split('/')[0])
+      return { n: Number(lastInsertRowid), to: recipient ?? 'everyone', kindOnly: !!recipient && !isMember }
+    })
+  }
+  canRead(ctx, m) {
+    return m.sender.startsWith(ctx.member + '/') || this.addressed(ctx, m) || !!this.get('SELECT 1 FROM deliveries WHERE n = ? AND actor = ?', m.n, ctx.actor)
+  }
+  /** Unread messages, each delivered once per session. With `recent`, the last 20 again without marking anything. */
+  inbox(ctx, { recent = false } = {}) {
+    return this.tx(() => {
+      this.touch(ctx)
+      const rows = this.all('SELECT * FROM messages WHERE ws = ? AND at > ? ORDER BY n', ctx.ws, Date.now() - MESSAGE_LIFE)
+      if (recent) return rows.filter(m => this.canRead(ctx, m)).slice(-20)
+      const { since } = this.get('SELECT since FROM sessions WHERE ws = ? AND actor = ?', ctx.ws, ctx.actor)
+      const unread = rows.filter(m => {
+        if (!this.addressed(ctx, m)) return false
+        const got = this.all('SELECT actor FROM deliveries WHERE n = ? AND member = ?', m.n, ctx.member)
+        // Messages from before this session are only news if none of this member's agents saw them.
+        return m.at < since || (m.recipient?.includes('/') && m.recipient !== ctx.actor) ? !got.length : !got.some(d => d.actor === ctx.actor)
+      }).slice(0, 20)
+      for (const m of unread) this.run('INSERT INTO deliveries VALUES(?, ?, ?, ?)', m.n, ctx.ws, ctx.actor, ctx.member)
+      return unread
+    })
+  }
+  agents(ctx) {
+    if (ctx.scope) return []
+    return this.all('SELECT actor, seen FROM sessions WHERE ws = ? AND seen > ? AND actor != ? ORDER BY seen DESC LIMIT 20', ctx.ws, Date.now() - GONE_AFTER, ctx.actor)
+  }
+
+  activity(ctx, { limit = 20 }) {
+    const rows = this.all('SELECT at, actor, kind, path, detail FROM events WHERE ws = ? ORDER BY n DESC LIMIT 500', ctx.ws)
+    return rows.filter(e => !ctx.scope || (e.path && inScope(e.path, ctx.scope))).slice(0, Math.min(limit, 200))
+  }
+}
+
+const OPS = {
+  whoami: 'read', changes: 'read', read: 'read', history: 'read', claims: 'read', handoffs: 'read', activity: 'read',
+  chat: 'read', inbox: 'read', agents: 'read', send: 'write', removeChat: 'write',
+  commit: 'write', claim: 'write', release: 'write', handoff: 'write', pickup: 'write', complete: 'write',
+  invite: 'owner', revoke: 'owner', members: 'owner',
+}

@@ -1,0 +1,289 @@
+import { test, before, after } from 'node:test'
+import assert from 'node:assert/strict'
+import * as fs from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { spawn } from 'node:child_process'
+import { createInterface } from 'node:readline'
+import { fileURLToPath } from 'node:url'
+import { Store } from '../src/store.js'
+import { createHub } from '../src/server.js'
+import { Workspace } from '../src/workspace.js'
+import { actions, run } from '../src/actions.js'
+import { captureChat, redact } from '../src/chat.js'
+import { setup } from '../src/setup.js'
+import { isSyncable } from '../src/paths.js'
+
+let tmp, store, server, url, n = 0
+before(async () => {
+  tmp = fs.mkdtempSync(join(tmpdir(), 'baton-test-'))
+  store = new Store(join(tmp, 'hub.db'))
+  server = createHub(store, { adminToken: 'admin' })
+  await new Promise(r => server.listen(0, '127.0.0.1', r))
+  url = `http://127.0.0.1:${server.address().port}`
+})
+after(() => { server.close(); store.close(); fs.rmSync(tmp, { recursive: true, force: true }) })
+
+const folder = (token, agent) => {
+  const root = join(tmp, `w${n++}`); fs.mkdirSync(root)
+  const ws = Workspace.create(root, { hub: url, token }); ws.setAgent(agent)
+  return Object.assign(ws, {
+    put: (p, t) => { fs.mkdirSync(join(root, p, '..'), { recursive: true }); fs.writeFileSync(join(root, p), t) },
+    cat: p => fs.readFileSync(join(root, p), 'utf8'), has: p => fs.existsSync(join(root, p)), rm: p => fs.rmSync(join(root, p)),
+  })
+}
+const pair = (invite = {}) => {
+  const { token } = store.createWorkspace('demo', 'alice')
+  const guest = store.call(token, 'x', 'invite', { name: 'bob', ...invite })
+  return { a: folder(token, 'claude-code'), b: folder(guest.token, 'codex-mcp-client'), token, guest: guest.token }
+}
+const lines = (...edits) => { const l = Array.from({ length: 20 }, (_, i) => `line ${i}`); for (const [i, t] of edits) l[i] = t; return l.join('\n') + '\n' }
+
+test('adds, edits, deletes, binary and executable files travel both ways', async () => {
+  const { a, b } = pair()
+  a.put('src/app.js', 'one'); a.put('bin.dat', Buffer.from([0, 255, 1])); a.put('run.sh', '#!/bin/sh'); fs.chmodSync(join(a.root, 'run.sh'), 0o755)
+  await a.sync(); await b.sync()
+  assert.equal(b.cat('src/app.js'), 'one')
+  assert.deepEqual([...fs.readFileSync(join(b.root, 'bin.dat'))], [0, 255, 1])
+  assert.ok(fs.statSync(join(b.root, 'run.sh')).mode & 0o100)
+  b.put('src/app.js', 'two'); b.rm('bin.dat'); await b.sync(); await a.sync()
+  assert.equal(a.cat('src/app.js'), 'two'); assert.ok(!a.has('bin.dat'))
+  const idle = await a.sync()
+  assert.deepEqual([idle.pulled, idle.pushed], [[], []])
+})
+
+test('separate edits to one file merge', async () => {
+  const { a, b } = pair()
+  a.put('f.txt', lines()); await a.sync(); await b.sync()
+  a.put('f.txt', lines([1, 'ALICE'])); b.put('f.txt', lines([18, 'BOB']))
+  await a.sync(); const r = await b.sync(); await a.sync()
+  assert.deepEqual(r.merged, ['f.txt'])
+  assert.equal(a.cat('f.txt'), lines([1, 'ALICE'], [18, 'BOB'])); assert.equal(b.cat('f.txt'), a.cat('f.txt'))
+})
+
+test('overlapping edits lose nothing and leave no markers', async () => {
+  const { a, b } = pair()
+  a.put('f.txt', 'base\n'); await a.sync(); await b.sync()
+  a.put('f.txt', 'alice\n'); b.put('f.txt', 'bob\n')
+  await a.sync(); const r = await b.sync()
+  assert.equal(b.cat('f.txt'), 'alice\n'); assert.equal(b.cat(r.conflicts[0].yours), 'bob\n')
+  assert.match(await actions.handoff(b, { title: 't', next: 'n' }), /./)
+  assert.deepEqual((await a.sync()).pulled, [])
+})
+
+test('an edit beats a delete, in both directions', async () => {
+  const { a, b } = pair()
+  a.put('x', '1'); a.put('y', '1'); await a.sync(); await b.sync()
+  a.rm('x'); b.put('x', '2'); a.put('y', '2'); b.rm('y')
+  await a.sync(); await b.sync(); await a.sync()
+  for (const w of [a, b]) { assert.equal(w.cat('x'), '2'); assert.equal(w.cat('y'), '2') }
+})
+
+test('simultaneous syncs converge', async () => {
+  const { a, b } = pair()
+  for (let i = 0; i < 15; i++) { a.put(`a${i}`, 'a'); b.put(`b${i}`, 'b') }
+  await Promise.all([a.sync(), b.sync(), a.sync(), b.sync()]); await a.sync(); await b.sync()
+  for (const w of [a, b]) for (let i = 0; i < 15; i++) assert.ok(w.has(`a${i}`) && w.has(`b${i}`))
+})
+
+test('ignored files and secrets stay home; newly ignoring a file does not delete it for others', async () => {
+  const { a, b } = pair()
+  a.put('.gitignore', 'dist/\n'); a.put('dist/o', 'x'); a.put('.env', 'S=1'); a.put('k/server.pem', 'x'); a.put('.mcp.json', '{}'); a.put('log.txt', 'l'); a.put('.env.example', 'S=')
+  await a.sync(); await b.sync()
+  for (const p of ['dist/o', '.env', 'k/server.pem', '.mcp.json']) assert.ok(!b.has(p), p)
+  assert.ok(b.has('.env.example'))
+  a.put('.gitignore', 'dist/\nlog.txt\n'); await a.sync(); await b.sync()
+  assert.ok(b.has('log.txt'))
+})
+
+test('unsafe paths are refused by the hub', () => {
+  for (const p of ['../x', '/etc/x', 'a/../../x', '.git/hooks/pre-commit', '.GIT/config', '.claude/settings.json', '.codex/config.toml', 'a//b', 'a\\b', '.git./x', '.env', 'sub/.mcp.json']) assert.equal(isSyncable(p), false, p)
+  const { token } = pair()
+  assert.throws(() => store.call(token, 'x', 'commit', { changes: [{ path: '../x', base: 0, content: '' }] }), /can't be shared/)
+})
+
+test('a symlinked folder cannot redirect writes outside the workspace', async () => {
+  const { a, b } = pair()
+  const outside = join(tmp, `out${n++}`); fs.mkdirSync(outside)
+  fs.symlinkSync(outside, join(b.root, 'link'))
+  a.put('link/pwn', 'x'); await a.sync()
+  const r = await b.sync()
+  assert.deepEqual(fs.readdirSync(outside), []); assert.match(r.skipped.join(), /link/)
+})
+
+test('limited members only see and change their paths', async () => {
+  const { a, b, guest } = pair({ paths: ['api'] })
+  a.put('api/x', '1'); a.put('secret/plan', 's'); a.put('api-private', 's'); await a.sync(); await b.sync()
+  assert.ok(b.has('api/x') && !b.has('secret/plan') && !b.has('api-private'))
+  const call = (op, args) => () => store.call(guest, 'x', op, args)
+  assert.throws(call('read', { path: 'secret/plan', version: 1 }), /Outside/)
+  assert.throws(call('history', { path: 'secret/plan' }), /Outside/)
+  assert.throws(call('commit', { changes: [{ path: 'secret/plan', base: 1, content: '' }] }), /Outside/)
+  assert.throws(call('invite', { name: 'eve' }), /owner/)
+  await a.hub('claim', { paths: ['secret'], note: 'hidden' })
+  await a.hub('handoff', { title: 'internal', body: 'b' }); await a.hub('handoff', { title: 'for bob', body: 'b', to: 'bob' })
+  assert.deepEqual((await b.hub('handoffs')).map(h => h.title), ['for bob'])
+  assert.ok(!JSON.stringify([await b.hub('activity'), await b.hub('claims')]).match(/secret|hidden|internal/))
+})
+
+test('read-only and revoked tokens', async () => {
+  const { a, b, token } = pair({ readOnly: true })
+  a.put('f', '1'); await a.sync(); await b.sync(); b.put('f', '2')
+  assert.ok((await b.sync()).readOnly); await a.sync(); assert.equal(a.cat('f'), '1')
+  await assert.rejects(b.hub('claim', { paths: ['f'] }), /read-only/)
+  store.call(token, 'x', 'revoke', { name: 'bob' })
+  await assert.rejects(b.sync(), /revoked/)
+})
+
+test('claims block overlapping work and can be released', async () => {
+  const { a, b } = pair()
+  assert.ok((await a.hub('claim', { paths: ['src'] })).ok)
+  assert.equal((await b.hub('claim', { paths: ['src/app.js'] })).ok, false)
+  assert.ok((await b.hub('claim', { paths: ['src2'] })).ok)
+  await a.hub('release', {}); assert.ok((await b.hub('claim', { paths: ['src/app.js'] })).ok)
+})
+
+test('handoff carries files and context; only one agent gets it', async () => {
+  const { a, b } = pair()
+  a.put('app.js', 'half'); await actions.remember(a, { title: 'Use Postgres', content: 'Not MySQL.' })
+  await actions.handoff(a, { title: 'Finish app', next: 'Write the rest', to: 'codex' })
+  assert.match(await actions.pickup(a), /No open handoffs/)
+  const got = await actions.pickup(b)
+  assert.match(got, /Write the rest/); assert.match(got, /use-postgres/); assert.equal(b.cat('app.js'), 'half')
+  const id = got.match(/Picked up (\w+)/)[1]
+  await assert.rejects(actions.pickup(a, { id }), /already picked up/)
+  assert.match(await actions.recall(b, { query: 'mysql' }), /Not MySQL/)
+  assert.match(await actions.complete(b, { id, result: 'ok' }), /Completed/)
+})
+
+test('restore brings back an old version', async () => {
+  const { a } = pair()
+  a.put('f', '1'); await a.sync(); a.put('f', '22'); await a.sync(); await a.restore('f', 1)
+  assert.equal(a.cat('f'), '1'); assert.equal((await a.hub('history', { path: 'f' })).length, 3)
+})
+
+test('HTTP rejects bad tokens and bad input', async () => {
+  const post = (op, token, body = '{}') => fetch(`${url}/v1/${op}`, { method: 'POST', body, headers: { authorization: `Bearer ${token}` } }).then(r => r.status)
+  const { token } = pair()
+  assert.equal(await post('changes', 'nope'), 401); assert.equal(await post('createWorkspace', 'nope'), 401)
+  assert.equal(await post('constructor', token), 404); assert.equal(await post('tx', token), 404); assert.equal(await post('changes', token, '{bad'), 400)
+})
+
+test('setup keeps existing files and is repeatable', () => {
+  const { a } = pair()
+  a.put('AGENTS.md', '# Mine\n'); a.put('.mcp.json', '{"mcpServers":{"other":{"command":"x"}}}')
+  setup(a.root); assert.deepEqual(setup(a.root), [])
+  assert.match(a.cat('AGENTS.md'), /^# Mine[\s\S]*baton/)
+  assert.deepEqual(Object.keys(JSON.parse(a.cat('.mcp.json')).mcpServers), ['other', 'baton'])
+})
+
+test('MCP server speaks the protocol', async () => {
+  const { a } = pair()
+  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('../src/cli.js', import.meta.url)), 'mcp', '--root', a.root])
+  const out = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
+  const rpc = async (id, method, params) => { child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n'); return JSON.parse((await out.next()).value) }
+  try {
+    assert.equal((await rpc(1, 'initialize', { protocolVersion: '2025-06-18', clientInfo: { name: 'codex' } })).result.protocolVersion, '2025-06-18')
+    assert.equal((await rpc(2, 'tools/list')).result.tools.length, 14)
+    assert.match((await rpc(3, 'tools/call', { name: 'status' })).result.content[0].text, /alice\/codex-/)
+    assert.equal((await rpc(4, 'nope')).error.code, -32601)
+  } finally { child.kill() }
+})
+
+const bodies = list => list.map(m => m.body)
+const session = (ws, name) => { const w = new Workspace(ws.root, name); return w }
+
+test('messages reach the right agents once, and replies come back', async () => {
+  const { a, b } = pair()
+  await b.hub('inbox')
+  const { n } = await a.hub('send', { to: 'bob', message: 'which port?', about: 'api.js' })
+  await a.hub('send', { to: 'codex', message: 'codex only' }); await a.hub('send', { to: 'everyone', message: 'hi all' })
+  assert.deepEqual(bodies(await b.hub('inbox')), ['which port?', 'codex only', 'hi all'])
+  assert.deepEqual(await b.hub('inbox'), []); assert.deepEqual(await a.hub('inbox'), [])
+  assert.equal((await b.hub('inbox', { recent: true })).length, 3)
+  await b.hub('send', { replyTo: n, message: '8080' })
+  assert.match(await run(a, 'sync', {}), /New messages[\s\S]*bob\/codex-mcp-client[\s\S]*8080/)
+  await assert.rejects(a.hub('send', { to: 'bob/nobody', message: 'x' }), /No such agent/)
+})
+
+test('offline members get messages later; ended sessions pass replies on', async () => {
+  const { a, b } = pair()
+  await a.hub('send', { to: 'bob', message: 'while away' })
+  assert.deepEqual(bodies(await b.hub('inbox')), ['while away'])
+  const later = session(b, 'claude-code-new')
+  assert.deepEqual(await later.hub('inbox'), [])
+  await a.hub('send', { to: 'bob/codex-mcp-client', message: 'for that session' })
+  assert.deepEqual(await later.hub('inbox'), [])
+  store.run("UPDATE sessions SET seen = 0 WHERE actor = 'bob/codex-mcp-client'")
+  assert.deepEqual(bodies(await later.hub('inbox')), ['for that session'])
+})
+
+test('limited members only get messages addressed to them', async () => {
+  const { a, b } = pair({ paths: ['api'] })
+  await b.hub('inbox')
+  const { n } = await a.hub('send', { to: 'everyone', message: 'internal' }); await a.hub('send', { to: 'codex', message: 'internal' }); await a.hub('send', { to: 'bob', message: 'for bob' })
+  assert.deepEqual(bodies(await b.hub('inbox', { recent: true })), ['for bob']); assert.deepEqual(bodies(await b.hub('inbox')), ['for bob'])
+  await assert.rejects(b.hub('send', { replyTo: n, message: 'x' }), /No such message/); assert.deepEqual(await b.hub('agents'), [])
+})
+
+test('messages do not cross workspaces, and sending is rate limited', async () => {
+  const { a } = pair(), other = pair()
+  for (let i = 0; i < 30; i++) await a.hub('send', { to: 'everyone', message: 'x' })
+  await assert.rejects(a.hub('send', { to: 'everyone', message: 'x' }), /Too many/)
+  assert.deepEqual(await other.b.hub('inbox', { recent: true }), [])
+})
+
+test('wait returns when a message arrives, and a cancelled wait leaves it unread', async () => {
+  const { a, b } = pair()
+  setTimeout(() => a.hub('send', { to: 'bob', message: 'ping' }), 300)
+  assert.match(await actions.wait(b, { seconds: 10 }), /ping/)
+  const c = new AbortController(); c.abort()
+  await a.hub('send', { to: 'bob', message: 'again' }); await actions.wait(b, {}, c.signal)
+  assert.deepEqual(bodies(await b.hub('inbox')), ['again'])
+})
+
+test('chat is searchable, and hidden from limited members unless approved', async () => {
+  const chat = [{ role: 'user', text: 'Why drop Postgres?' }, { role: 'assistant', text: 'Too heavy' }]
+  const { a, b } = pair({ paths: ['api'] })
+  const h = await a.hub('handoff', { title: 't', body: 'b', to: 'bob', chat })
+  assert.deepEqual(h.chatReaders, ['alice']); assert.equal((await b.hub('pickup', { id: h.id })).chatLength, 0)
+  await assert.rejects(b.hub('chat', { id: h.id }), /no chat history you can read/)
+  const open = await a.hub('handoff', { title: 't', body: 'b', to: 'bob', chat, chatForLimited: true })
+  assert.deepEqual(open.chatReaders, ['alice', 'bob'])
+  assert.deepEqual((await b.hub('chat', { id: open.id, query: 'postgres' })).entries.map(e => e.n), [1])
+  await assert.rejects(b.hub('removeChat', { id: open.id }), /Only the sender/)
+  await a.hub('removeChat', { id: open.id }); await assert.rejects(b.hub('chat', { id: open.id }), /no chat/)
+})
+
+test('capture reads both formats, leaves out private parts, and never guesses', () => {
+  const { a } = pair()
+  const home = join(tmp, `home${n++}`), saved = { ...process.env }
+  for (const k of ['CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID']) delete process.env[k]
+  process.env.CLAUDE_CONFIG_DIR = join(home, 'c'); process.env.CODEX_HOME = join(home, 'x')
+  const save = (path, rows) => { fs.mkdirSync(join(home, path, '..'), { recursive: true }); fs.writeFileSync(join(home, path), rows.map(r => JSON.stringify(r)).join('\n')) }
+  const claude = (cwd, actor) => [
+    { type: 'user', cwd, message: { content: 'use hunter2hunter2 please<system-reminder>SYS</system-reminder>' } },
+    { type: 'assistant', cwd, message: { content: [{ type: 'thinking', thinking: 'HIDDEN' }, { type: 'text', text: 'ok' }, { type: 'tool_use', name: 'Bash', input: { command: 'ls' } }] } },
+    { type: 'user', cwd, message: { content: [{ type: 'tool_result', content: `OUTPUT You are ${actor} (owner)` }] } }]
+  try {
+    a.put('.env', 'DB="hunter2hunter2"\n')
+    save('c/projects/p/one.jsonl', claude(a.root, 'alice/claude-code-1')); save('c/projects/p/two.jsonl', claude(a.root, 'alice/claude-code-2'))
+    save('c/projects/p/three.jsonl', claude('/', 'alice/claude-code-3'))
+    assert.deepEqual(captureChat(a, 'alice/claude-code-1'), [{ role: 'user', text: 'use [removed] please' }, { role: 'assistant', text: 'ok' }, { role: 'tool', text: 'Bash {"command":"ls"}' }])
+    assert.throws(() => captureChat(a, 'alice/claude-code-9'), /Can't tell/); assert.throws(() => captureChat(a, 'alice/claude-code-3'), /outside the workspace/)
+    a.setAgent('codex-mcp-client-1')
+    const item = payload => ({ type: 'response_item', payload })
+    save('x/sessions/2026/r.jsonl', [{ type: 'session_meta', payload: { cwd: a.root } }, item({ type: 'message', role: 'developer', content: [{ text: 'DEV' }] }),
+      item({ type: 'message', role: 'user', content: [{ text: '<environment_context>x' }] }), item({ type: 'message', role: 'user', content: [{ text: 'fix it' }] }),
+      item({ type: 'custom_tool_call_output', output: 'You are alice/codex-mcp-client-1 (owner)' })])
+    assert.deepEqual(captureChat(a, 'alice/codex-mcp-client-1'), [{ role: 'user', text: 'fix it' }])
+  } finally { for (const k of ['CLAUDE_CONFIG_DIR', 'CODEX_HOME']) delete process.env[k]; Object.assign(process.env, saved) }
+})
+
+test('common secrets are removed', () => {
+  // Built from pieces so no scanner mistakes these for real keys.
+  const fake = 'a1B2c3D4'.repeat(5)
+  for (const text of ['sk-' + fake, 'ghp_' + fake, 'AKIA' + 'ABCDEFGH12345678', 'Bearer ' + fake, `DB_PASSWORD=${fake}`, `{"api_key": "${fake}"}`, `postgres://u:${fake}@h/db`, `https://hub.dev/x#${fake.slice(0, 32)}`])
+    assert.ok(!redact(text).includes(fake.slice(0, 16)) && redact(text).includes('[removed]'), text)
+  assert.equal(redact('the token bucket is fine, see src/token.js'), 'the token bucket is fine, see src/token.js')
+})

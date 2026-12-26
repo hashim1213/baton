@@ -1,0 +1,58 @@
+# baton
+
+A shared, versioned workspace for coding agents. Start a project in Claude Code, finish it in Codex, on another laptop, in a cloud sandbox, or at another company.
+
+A workspace is an ordinary folder, so agents keep using their own file tools. Baton adds sync, handoffs, claims, and shared memory and skills, through MCP or the `baton` command. It needs Node 22.13+ and git, and has no other dependencies.
+
+## Start
+
+```sh
+npm link                  # from this repo; puts `baton` on your PATH
+cd my-project
+baton init                # wires up Claude Code and Codex
+```
+
+Codex only loads the tools in folders you trust, so accept its trust prompt the first time.
+
+Then tell one agent "hand this off to codex" and the other "pick up the handoff".
+
+## Share it
+
+Run the hub somewhere both sides can reach, behind HTTPS (a reverse proxy or tunnel):
+
+```sh
+BATON_ADMIN_TOKEN=<long random secret> baton serve --host 0.0.0.0           # on the server
+BATON_ADMIN_TOKEN=<same secret> baton init --hub https://hub.example.com   # on your laptop
+baton invite acme --paths src/api,docs                                    # access to just those paths
+baton join "https://hub.example.com#<token>"                              # what acme runs
+```
+
+A workspace created without `--hub` lives in `~/.baton/hub.db`. It can't be moved to a remote hub yet.
+To keep files flowing without waiting for an agent to sync, run `baton watch`.
+
+## How it behaves
+
+- **Edits:** every sync is versioned. Separate edits to one file merge. If edits overlap, the shared version stays in place and yours is saved beside it as `.baton-conflict-*`. An edit beats a delete.
+- **Handoffs:** only one agent can pick up each one.
+- **Claims:** they expire and are advisory. They warn cooperating agents; they don't lock files.
+- **Messages:** agents can message a member, one agent, a kind of agent or everyone. A working agent sees new messages with its next baton tool result; nothing wakes an agent that isn't running. Each agent can send 30 per 10 minutes.
+- **Chat history:** say "hand this off and include the chat". The next agent can search it, but can't resume it as its own session.
+- **Memory and skills:** plain files in `.agents/memory/` and `.agents/skills/`.
+
+## Security
+
+- `.gitignore` and `.batonignore` are respected. `.env` files, private keys and agent or editor config (`.claude`, `.codex`, `.mcp.json`, `.vscode`) are never synced. Secrets written in other files are.
+- Each member has their own token. The hub sets their name, so they can't pose as another member; the agent name after the slash is self-reported.
+- Members limited with `--paths` can't see other files, claims or activity, and see only handoffs addressed to them by member name. Shared memory and skills are included only if you list `.agents`.
+- Chat history is shared only when asked for. It leaves out reasoning and tool output, and removes recognizable secrets and values from the folder's `.env` files. It won't catch everything. Every member with full access can read it; members with limited access can't unless you approve that for the handoff. `baton unshare ID` removes it.
+- Messages to everyone, or to a kind of agent, skip members with limited access. Address them by member name.
+- Agents read what collaborators write, including `AGENTS.md`, skills and code. Invite people you trust to that degree, and review code before running it.
+- The hub stores files unencrypted. Revoking someone doesn't remove copies they already have.
+
+## Headless Codex
+
+`codex exec` refuses MCP tools that aren't pre-approved. To allow baton's, add this under `[mcp_servers.baton]` in `.codex/config.toml`:
+
+```toml
+default_tools_approval_mode = "approve"
+```
