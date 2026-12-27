@@ -3,6 +3,7 @@ name = "baton-drive"
 version = "0.1.0"
 edition = "2021"
 description = "Mounts a baton workspace as a drive"
+license = "MIT"
 
 [dependencies]
 anyhow = "1"

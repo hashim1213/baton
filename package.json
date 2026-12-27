@@ -3,6 +3,8 @@
   "version": "0.1.0",
   "private": true,
   "description": "A shared, versioned workspace that any coding agent can pick up",
+  "license": "MIT",
+  "repository": "github:hashim1213/baton",
   "type": "module",
   "bin": {
     "baton": "src/cli.ts"

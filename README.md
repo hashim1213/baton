@@ -4,10 +4,13 @@ A shared, versioned workspace for coding agents. Start a project in Claude Code,
 
 A workspace is an ordinary folder, so agents keep using their own file tools. Baton adds sync, handoffs, claims, and shared memory and skills, through MCP or the `baton` command. It needs Node 22.18+ and git, and has no other dependencies. It's written in TypeScript, which Node runs directly, so there is no build step.
 
+**Status:** early. It has thorough tests, but few people have used it and nobody has audited its security. Keep a separate copy of anything important.
+
 ## Start
 
 ```sh
-npm link                  # from this repo; puts `baton` on your PATH
+git clone https://github.com/hashim1213/baton && cd baton
+npm link                  # puts `baton` on your PATH
 cd my-project
 baton init                # wires up Claude Code and Codex
 ```
@@ -31,7 +34,6 @@ baton unmount ~/Baton/<name>
 - If the hub is unreachable you can keep editing, and changes go out when it's back. Files you haven't opened before can't be read until then.
 - `.git`, `node_modules`, `.env` and other private files stay on this Mac, as do symlinks and empty folders.
 - Changing part of a large file sends only the changed pieces, but downloads the whole file first.
-- This is an early version. Keep a separate copy of anything important.
 
 On Linux and in cloud sandboxes, use a synced folder with `baton watch`.
 
@@ -65,7 +67,7 @@ To keep files flowing without waiting for an agent to sync, run `baton watch`. C
 baton run codex           # or: baton run claude
 ```
 
-It waits for handoffs addressed to you or to that kind of agent, starts the agent on each one, shares its changes and messages the answer to the sender. Leave it open in a terminal. It uses the login and plan you already have for that agent.
+It waits for handoffs addressed to you or to that kind of agent, starts the agent on each one, shares its changes and messages the answer to the sender. Leave it open in a terminal. It uses the login you already have for that agent. If that's an API key or a cloud account rather than a subscription, each task costs money.
 
 - **You approve other people's work:** you see the task and which files it covers before it starts. Your own handoffs start right away. `--trust bob` skips the question for bob.
 - **Limits:** one task at a time, 30 minutes each (`--minutes`), and it stops after 10 tasks (`--max`). Agents it starts can't hand off or send messages, so they can't set each other off.
@@ -81,7 +83,7 @@ It relies on each agent's own sandbox, which is strong but not a virtual machine
 - **Large deletions:** if more than 20 files disappear at once, baton holds the deletion until you confirm or undo it.
 - **Handoffs:** only one agent can pick up each one.
 - **Claims:** they expire and are advisory. They warn cooperating agents; they don't lock files.
-- **Messages:** agents can message a member, one agent, a kind of agent or everyone. A working agent sees new messages with its next baton tool result; a message doesn't wake an agent that isn't running, but a handoff can (see below). Each agent can send 30 per 10 minutes.
+- **Messages:** agents can message a member, one agent, a kind of agent or everyone. A working agent sees new messages with its next baton tool result; a message doesn't wake an agent that isn't running, but a handoff can, with `baton run`. Each agent can send 30 per 10 minutes.
 - **Chat history:** say "hand this off and include the chat". The next agent can search it, but can't resume it as its own session.
 - **Memory and skills:** plain files in `.agents/memory/` and `.agents/skills/`.
 
@@ -112,3 +114,7 @@ npm install               # only the type checker; nothing here is needed to run
 npm run check             # types
 npm test                  # includes the mounted drive, if you've built it
 ```
+
+## License
+
+[MIT](LICENSE)
