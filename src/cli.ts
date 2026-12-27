@@ -41,7 +41,9 @@ Work
   baton pickup [ID] [--force]
   baton complete ID --result "..."
   baton run claude|codex                Wait for handoffs, start that agent on each, and send back the result
-                [--trust NAME,NAME]     Whose handoffs start without asking you (yours always do)
+                                        For other people's, you approve the task, then what it changed
+                [--trust NAME,NAME]     Whose handoffs skip both questions (yours always do)
+                [--review]              Review the changes for everyone's, including yours
                 [--bring node_modules]  Local files the agent needs that aren't shared
                 [--minutes 30] [--max 10] [--model NAME] [--once]
   baton claim PATH... [--note "..."] [--minutes 30]
@@ -59,7 +61,7 @@ const string = { type: 'string' } as const, boolean = { type: 'boolean' } as con
 const { values: o, positionals: [cmd, ...rest] } = parseArgs({
   allowPositionals: true,
   options: { name: string, hub: string, url: string, paths: string, 'read-only': boolean, port: string, host: string, next: string, done: string, notes: string,
-    to: string, force: boolean, result: string, note: string, minutes: string, content: string, root: string, 'with-chat': boolean, instructions: boolean, 'confirm-deletes': string, 'undo-deletes': boolean, 'chat-for-limited': boolean, from: string, about: string, 'reply-to': string, recent: boolean, seconds: string, trust: string, bring: string, model: string, max: string, once: boolean, help: { type: 'boolean', short: 'h' } },
+    to: string, force: boolean, result: string, note: string, minutes: string, content: string, root: string, 'with-chat': boolean, instructions: boolean, 'confirm-deletes': string, 'undo-deletes': boolean, 'chat-for-limited': boolean, from: string, about: string, 'reply-to': string, recent: boolean, seconds: string, trust: string, bring: string, model: string, max: string, once: boolean, review: boolean, help: { type: 'boolean', short: 'h' } },
 })
 const open = () => new Workspace(o.root ?? findRoot())
 const number = (value: string | undefined) => value ? Number(value) : undefined
@@ -192,7 +194,7 @@ const commands: Record<string, () => unknown> = {
 
   async run() {
     const list = (text?: string) => text?.split(',').map(s => s.trim()).filter(Boolean)
-    await runAgent(open(), need(rest[0], 'agent (claude or codex)'), { trust: list(o.trust), bring: list(o.bring), model: o.model, minutes: number(o.minutes), max: number(o.max), once: o.once })
+    await runAgent(open(), need(rest[0], 'agent (claude or codex)'), { trust: list(o.trust), review: o.review, bring: list(o.bring), model: o.model, minutes: number(o.minutes), max: number(o.max), once: o.once })
   },
 
   async unshare() {

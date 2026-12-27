@@ -27,6 +27,7 @@ interface State {
   files: Record<string, { version: number; id: string | null }>
   stats: Record<string, { stamp: string; id: string }> // saves re-hashing files that haven't changed
 }
+export interface Pending { path: string; id: string | null; was: string | null }
 interface SyncOptions { confirmDeletes?: number; undoDeletes?: boolean }
 
 export function connect({ hub, token }: Config, agent: string): Hub {
@@ -225,18 +226,45 @@ export class Workspace {
     catch (e) { if (errorCode(e) === 'ENOENT') return { seq: 0, files: {}, stats: {} }; throw e }
   }
 
+  private async access() {
+    const me = await this.hub('whoami'), { limit } = this
+    return { scope: limit ? overlap(me.scope, limit.scope) : me.scope, instructions: me.instructions && !limit, write: me.role !== 'reader' && limit?.write !== false }
+  }
+
+  /** What the next sync would share, without sharing it. id is null for a deleted file. */
+  pending() {
+    return this.locked(async () => {
+      const state = this.loadState(), { scope, instructions, write } = await this.access()
+      if (!write) return []
+      const { local, paths } = this.changed(state, scope)
+      return paths.filter(p => instructions || !isInstruction(p)).sort().map(path => ({ path, id: local[path] ?? null, was: state.files[path]?.id ?? null }))
+    })
+  }
+  /** A pending change as a patch. */
+  async patch({ path, id, was }: Pending) {
+    const { version } = this.loadState().files[path] ?? {}
+    const old = was && version ? await this.download(path, version, was) : null
+    try {
+      // Settings that would run a program on the contents are off: the contents may not be trustworthy.
+      const args = ['diff', '--no-index', '--no-ext-diff', '--no-textconv', '--no-color', '--', old ?? '/dev/null', id ? this.locate(path) : '/dev/null']
+      const { stdout, status, error } = spawnSync('git', args, { cwd: '/', encoding: 'utf8', maxBuffer: 1 << 28 })
+      if (error || (status !== 0 && status !== 1)) throw new Error(`Can't compare ${path}`)
+      const start = stdout.search(/^(@@|Binary files)/m)
+      return start === -1 ? '' : stdout[start] === 'B' ? 'Binary file, not shown\n' : stdout.slice(start) // the header names temporary files
+    } finally { if (old) fs.rmSync(old, { force: true }) }
+  }
+
   /** confirmDeletes: how many held deletions the user approved. undoDeletes: bring those files back instead. */
   sync({ confirmDeletes, undoDeletes = false }: SyncOptions = {}): Promise<SyncReport> {
     if (this.config.drive) return this.settleDrive(this.config.drive, { confirmDeletes, undoDeletes })
     return this.locked(async () => {
       const report: SyncReport = { pulled: [], pushed: [], merged: [], conflicts: [], skipped: [], held: [], readOnly: false }
       const state = this.loadState()
-      const me = await this.hub('whoami'), { limit } = this
-      const scope = limit ? overlap(me.scope, limit.scope) : me.scope, instructions = me.instructions && !limit
+      const { scope, instructions, write } = await this.access()
       try {
         for (let attempt = 0; attempt < 6; attempt++) {
           await this.pull(state, scope, report)
-          if (me.role === 'reader' || limit?.write === false) { report.readOnly = true; break }
+          if (!write) { report.readOnly = true; break }
           if (await this.push(state, { scope, instructions, confirmDeletes, undoDeletes }, report)) break
           if (attempt === 5) throw new Error('Files kept changing on the hub during sync; try again')
         }
@@ -325,12 +353,19 @@ export class Workspace {
     } finally { for (const tmp of temps) fs.rmSync(tmp, { force: true }) }
   }
 
+  /** Files that differ from what the hub had at the last pull. */
+  private changed(state: State, scope: Scope) {
+    const { local, skipped } = this.scan(state, scope)
+    const paths = [...new Set([...Object.keys(local), ...Object.keys(state.files)])]
+      .filter(p => !skipped.has(p) && inScope(p, scope) && (local[p] ?? null) !== (state.files[p]?.id ?? null))
+    return { local, skipped, paths }
+  }
+
   /** Returns false if someone else committed first and we need to pull again. */
   private async push(state: State, { scope, instructions, confirmDeletes, undoDeletes }: SyncOptions & { scope: Scope; instructions: boolean }, report: SyncReport) {
-    const { local, skipped } = this.scan(state, scope)
+    const { local, skipped, paths: all } = this.changed(state, scope)
     for (const line of skipped.values()) if (!report.skipped.includes(line)) report.skipped.push(line)
-    let paths = [...new Set([...Object.keys(local), ...Object.keys(state.files)])]
-      .filter(p => !skipped.has(p) && inScope(p, scope) && (local[p] ?? null) !== (state.files[p]?.id ?? null))
+    let paths = all
 
     if (!instructions) {
       for (const p of paths.filter(isInstruction)) {

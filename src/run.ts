@@ -13,10 +13,12 @@ import { describeSync } from './actions.ts'
 import { redact } from './chat.ts'
 import { HubError } from './store.ts'
 import { errorMessage, type Handoff, type Scope } from './types.ts'
-import { Workspace, localHubFile } from './workspace.ts'
+import { Workspace, localHubFile, type Pending } from './workspace.ts'
 
 export interface RunOptions {
-  trust?: string[] // members whose handoffs start without asking
+  trust?: string[] // members whose handoffs run without asking you anything
+  review?: boolean // review your own and trusted members' work too
+  ask?: (question: string) => Promise<boolean> // instead of the terminal
   bring?: string[] // local folders to copy in, such as node_modules
   model?: string
   minutes?: number
@@ -27,7 +29,7 @@ interface Job { program: string; work: string; tmp: string; answer: string; mode
 interface Launch { args: string[]; env?: NodeJS.ProcessEnv; stdout: 'answer' | 'log' }
 interface Kind { program: string; agent: string; launch(job: Job): Launch }
 
-const POLL = 3000, MAX_ANSWER = 8000, LOG_LIFE = 14 * 24 * 3600_000
+const POLL = 3000, SHOW_LINES = 300, MAX_ANSWER = 8000, LOG_LIFE = 14 * 24 * 3600_000
 const sleep = (ms: number, signal: AbortSignal) => new Promise<void>(r => {
   const done = () => { clearTimeout(timer); signal.removeEventListener('abort', done); r() }
   const timer = setTimeout(done, ms)
@@ -146,7 +148,7 @@ async function start(kind: Kind, job: Job, h: Handoff, log: string, minutes: num
   return why
 }
 
-export async function runAgent(ws: Workspace, name: string, { trust = [], bring = [], model, minutes = 30, max = 10, once = false }: RunOptions = {}) {
+export async function runAgent(ws: Workspace, name: string, { trust = [], review = false, ask: givenAsk, bring = [], model, minutes = 30, max = 10, once = false }: RunOptions = {}) {
   if (!Object.hasOwn(KINDS, name)) throw new Error(`baton run can start: ${Object.keys(KINDS).join(', ')}`)
   if (!(minutes > 0 && minutes <= 1440)) throw new Error('--minutes must be between 1 and 1440')
   if (!(Number.isInteger(max) && max > 0)) throw new Error('--max must be a whole number above 0')
@@ -163,7 +165,7 @@ export async function runAgent(ws: Workspace, name: string, { trust = [], bring 
 
   const home = dirname(localHubFile()), runs = join(home, 'runs'), copies = copiesDir()
   fs.mkdirSync(runs, { recursive: true, mode: 0o700 })
-  for (const f of fs.readdirSync(runs)) if (f.endsWith('.log') && fs.statSync(join(runs, f)).mtimeMs < Date.now() - LOG_LIFE) fs.rmSync(join(runs, f))
+  for (const f of fs.readdirSync(runs)) if (/\.(log|diff)$/.test(f) && fs.statSync(join(runs, f)).mtimeMs < Date.now() - LOG_LIFE) fs.rmSync(join(runs, f))
 
   const stop = new AbortController(), { signal } = stop
   const onSignal = () => { if (signal.aborted) process.exit(1); console.log('\nStopping…'); stop.abort() }
@@ -172,7 +174,7 @@ export async function runAgent(ws: Workspace, name: string, { trust = [], bring 
   const input = process.stdin.isTTY ? createInterface({ input: process.stdin }) : null
   let answer: ((line: string) => void) | null = null
   input?.on('line', line => answer?.(line))
-  const ask = (question: string) => new Promise<boolean>(done => {
+  const fromTerminal = (question: string) => new Promise<boolean>(done => {
     const finish = (yes: boolean) => { answer = null; signal.removeEventListener('abort', no); done(yes) }
     const no = () => finish(false)
     process.stdout.write(question)
@@ -180,20 +182,43 @@ export async function runAgent(ws: Workspace, name: string, { trust = [], bring 
     signal.addEventListener('abort', no)
   })
 
+  const ask = givenAsk ?? (input ? fromTerminal : null)
+  if (review && !ask) throw new Error('--review needs a terminal, so it can ask you')
+
   const mine = (h: Handoff) => h.status === 'open' && !!h.recipient && (h.recipient === me.member || ws.agent.startsWith(h.recipient))
   const seen = new Set<string>() // each handoff gets one chance per run of this command, so a failing one can't loop
   let done = 0, trouble = ''
+
+  const vouched = (h: Handoff) => [me.member, ...trust].includes(h.sender.split('/')[0])
 
   /** Asks you, unless it's your own work or someone you chose to trust. */
   async function approved(h: Handoff, scope: Scope) {
     const sender = h.sender.split('/')[0]
     console.log(`\n[${h.id}] ${printable(h.title)}, from ${printable(h.sender)}`)
-    if (sender === me.member || trust.includes(sender)) return true
-    if (!input) { console.log(`Waiting for you: run this in a terminal to approve it, or start with --trust ${sender}`); return false }
+    if (vouched(h)) return true
+    if (!ask) { console.log(`Waiting for you: run this in a terminal to approve it, or start with --trust ${sender}`); return false }
     console.log(`\n${printable(h.body)}\n\n${name} would see and change: ${scope ? scope.map(printable).join(', ') || 'nothing' : 'everything in this workspace'}`)
     const yes = await ask(`Start ${name} on this? [y/N] `)
     if (!yes && !signal.aborted) console.log('Skipped. It stays open, and you are asked again the next time you start baton run.')
     return yes
+  }
+
+  /** Shows what the agent changed, and asks whether to share it. */
+  async function accepted(h: Handoff, copy: Workspace, changes: Pending[]) {
+    const color = (code: number, text: string) => process.stdout.isTTY ? `\x1b[${code}m${text}\x1b[0m` : text
+    const lines: string[] = [], list: string[] = []
+    for (const c of changes) {
+      const patch = printable(await copy.patch(c)).split('\n').slice(0, -1), count = (sign: string) => patch.filter(l => l.startsWith(sign)).length
+      const kind = !c.id ? 'deleted' : !c.was ? 'new' : 'changed', runs = c.id?.endsWith('x') && !c.was?.endsWith('x') ? ', now executable' : ''
+      const title = `${printable(c.path)} (${kind}${runs}, +${count('+')} -${count('-')})`
+      list.push(title); lines.push(`=== ${title}`, ...patch, '')
+    }
+    const file = join(runs, `${h.id}.diff`)
+    fs.writeFileSync(file, lines.join('\n'), { mode: 0o600 })
+    console.log(`\n${lines.slice(0, SHOW_LINES).map(l => l.startsWith('===') ? color(1, l) : l.startsWith('+') ? color(32, l) : l.startsWith('-') ? color(31, l) : l).join('\n')}`)
+    if (lines.length > SHOW_LINES) console.log(color(1, `Only the first ${SHOW_LINES} of ${lines.length} lines are shown. Read the rest before you decide: ${file}\n`))
+    console.log(`${list.length} ${list.length === 1 ? 'file' : 'files'}:\n${list.slice(0, 50).map(l => `  ${l}`).join('\n')}${list.length > 50 ? `\n  and ${list.length - 50} more` : ''}\n`)
+    return ask!(`Share this with everyone who can see these files, and send ${printable(h.sender.split('/')[0])} the answer? [y/N] `)
   }
 
   async function tell(h: Handoff, message: string) {
@@ -241,8 +266,31 @@ export async function runAgent(ws: Workspace, name: string, { trust = [], bring 
         console.log(`Not done: ${why ?? printable(text)}\nNo files were changed, and the handoff is open again.`)
         return
       }
+      console.log(`Finished in ${Math.round((Date.now() - began) / 1000)}s.\n\n${printable(text)}`)
+      const keepCopy = () => {
+        let kept = join(runs, h.id)
+        for (let i = 2; fs.existsSync(kept); i++) kept = join(runs, `${h.id}-${i}`) // from an earlier try
+        fs.rmSync(join(files, '.baton'), { recursive: true })
+        fs.cpSync(files, kept, { recursive: true, verbatimSymlinks: true, mode: fs.constants.COPYFILE_FICLONE })
+        return kept
+      }
+      let confirmDeletes: number | undefined
+      if (review || !vouched(h)) {
+        const changes = await copy.pending()
+        if (changes.length) {
+          const yes = await accepted(h, copy, changes)
+          const same = JSON.stringify(await copy.pending()) === JSON.stringify(changes) // share only what was shown
+          if (!yes || !same) {
+            await ws.hub('putBack', { id: h.id }); picked = false
+            await tell(h, `Not shared: "${h.title}". ${name} worked on it, but ${signal.aborted || !same ? 'it was stopped before the changes were shared' : `${me.member} looked at the changes and decided not to share them`}.\n\nNo files were changed. The handoff is open again.`)
+            console.log(`${same ? '' : 'The files changed while you were reading. '}Nothing was shared, and the handoff is open again. The agent's copy is in ${keepCopy()}`)
+            return
+          }
+          confirmDeletes = changes.filter(c => !c.id).length
+        }
+      }
       copy.limit = await ws.hub('senderAccess', { id: h.id }) // may have changed meanwhile
-      const synced = await copy.sync()
+      const synced = await copy.sync({ confirmDeletes })
       const left = [
         ...synced.conflicts.map(c => `- ${c.path}: ${c.theirs} changed it at the same time, so their version was kept`),
         ...(synced.held.length ? [`- ${synced.held.length} deletions, because that many need a person's approval`] : []),
@@ -250,13 +298,8 @@ export async function runAgent(ws: Workspace, name: string, { trust = [], bring 
       const changed = [...new Set([...synced.pushed, ...synced.merged])]
       await ws.hub('complete', { id: h.id, result: redact(text) }); picked = false
       await tell(h, `Done: "${h.title}"\n\n${text.slice(0, MAX_ANSWER)}\n\n${changed.length ? `Changed: ${changed.slice(0, 20).join(', ')}${changed.length > 20 ? ` and ${changed.length - 20} more` : ''}` : 'No files were changed.'}${left.length ? `\n\nNot shared:\n${left.slice(0, 10).join('\n')}` : ''}`)
-      console.log(`Done in ${Math.round((Date.now() - began) / 1000)}s.\n\n${printable(text)}\n\n${printable(describeSync(synced))}`)
-      if (left.length) {
-        const kept = join(runs, h.id)
-        fs.rmSync(join(files, '.baton'), { recursive: true })
-        fs.cpSync(files, kept, { recursive: true, verbatimSymlinks: true, mode: fs.constants.COPYFILE_FICLONE })
-        console.log(`\nSome of the work wasn't shared. The agent's full copy is in ${kept}`)
-      }
+      console.log(`\nDone. ${printable(describeSync(synced))}`)
+      if (left.length) console.log(`\nSome of the work wasn't shared. The agent's full copy is in ${keepCopy()}`)
     } catch (error) {
       if (picked) await ws.hub('putBack', { id: h.id }).catch(() => {})
       console.log(`Couldn't finish ${h.id}: ${errorMessage(error)}`)

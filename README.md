@@ -2,7 +2,7 @@
 
 A shared, versioned workspace for coding agents. Start a project in Claude Code, finish it in Codex, on another laptop, in a cloud sandbox, or at another company.
 
-![Maya's Claude Code hands a bug to Dana's Codex, which can only see the api folder, and gets back a fix and a test](docs/demo.gif)
+![Maya's Claude Code hands a bug to Dana's Codex, which can only see the api folder. Dana approves the task and reviews the changes, and Maya gets back a fix and a test](docs/demo.gif)
 
 *A real run with both sides on one Mac, with the waiting shortened. [Video](docs/demo.mp4)*
 
@@ -73,7 +73,8 @@ baton run codex           # or: baton run claude
 
 It waits for handoffs addressed to you or to that kind of agent, starts the agent on each one, shares its changes and messages the answer to the sender. Leave it open in a terminal. It uses the login you already have for that agent. If that's an API key or a cloud account rather than a subscription, each task costs money.
 
-- **You approve other people's work:** you see the task and which files it covers before it starts. Your own handoffs start right away. `--trust bob` skips the question for bob.
+- **You approve other people's work twice:** before it starts, you see the task and which files it covers. When it's finished, you see every change, and nothing is shared until you say yes. If you say no, the agent's work is kept on your machine only.
+- **Your own handoffs** skip both questions. `--trust bob` skips them for bob too, and `--review` shows you the changes for everyone's, including yours.
 - **Limits:** one task at a time, 30 minutes each (`--minutes`), and it stops after 10 tasks (`--max`). Agents it starts can't hand off or send messages, so they can't set each other off.
 - **What the agent can reach:** a temporary copy with only the files the sender can see too. It has no network, and can't read your home folder, temporary folders, your baton token or files such as `.env`. It can't change `AGENTS.md` or the other protected files.
 - **If it fails:** nothing is shared, the handoff opens again, and the sender is told why.

@@ -13,7 +13,7 @@ import { createHub } from '../src/server.ts'
 import { Workspace } from '../src/workspace.ts'
 import { sha256 } from '../src/content.ts'
 import { overlap } from '../src/paths.ts'
-import { printable } from '../src/run.ts'
+import { printable, runAgent, type RunOptions } from '../src/run.ts'
 
 let tmp: string, store: Store, server: Server, url: string, n = 0
 before(async () => {
@@ -45,9 +45,18 @@ async function setup(invite: Partial<Args<'invite'>> = {}, files: Record<string,
     for (const s of [child.stdout, child.stderr]) s.on('data', d => { out += d })
     child.on('close', code => done({ code, out }))
   })
+  /** The same in this process, answering each question in turn. */
+  const attended = async (answers: (boolean | (() => boolean))[], options: RunOptions = {}) => {
+    const asked: string[] = [], out: string[] = [], old = { ...process.env }, log = console.log
+    Object.assign(process.env, { BATON_HOME: home, CODEX_HOME: home, PATH: join(tmp, 'bin') + delimiter + process.env.PATH })
+    console.log = (...a) => { out.push(a.join(' ')) }
+    try { await runAgent(new Workspace(root), 'codex', { once: true, ask: async q => { asked.push(q); const a = answers.shift() ?? false; return typeof a === 'function' ? a() : a }, ...options }) }
+    finally { console.log = log; process.env = old }
+    return { asked, out: out.join('\n') }
+  }
   const read = async (path: string) => { await a.sync(); return fs.existsSync(join(root, path)) ? fs.readFileSync(join(root, path), 'utf8') : null }
   const status = (id: string) => store.call(token, 'x', 'handoffs', { all: true }).find(h => h.id === id)!
-  return { a, root, home, token, bob, hand, run, read, status, inbox: (who: string) => store.call(who, 'claude-code-1', 'inbox').map(m => m.body).join('\n') }
+  return { a, root, home, token, bob, hand, run, attended, read, status, inbox: (who: string) => store.call(who, 'claude-code-1', 'inbox').map(m => m.body).join('\n') }
 }
 
 for (const agent of ['claude', 'codex']) test(`${agent} does a handoff, and the sender gets the files and the answer`, async () => {
@@ -131,4 +140,37 @@ test("edits that collide are reported, and the agent's copy is kept", async () =
 test('overlap and printable', () => {
   assert.equal(overlap(null, null), null); assert.deepEqual(overlap(['a'], null), ['a']); assert.deepEqual(overlap(['a', 'b/c'], ['a/x', 'b']), ['b/c', 'a/x']); assert.deepEqual(overlap(['a'], ['b']), [])
   assert.equal(printable('a\r\nb\x1b[1m\u202ec\t'), 'a\nb\ufffd[1m\ufffdc\t')
+})
+
+test("someone else's changes are shown, and shared only after a yes", async () => {
+  const w = await setup({}, { 'api/x': 'one\n', old: 'gone\n', pic: 'a\0b' })
+  const work = 'echo two > api/x; rm old; printf "\\033[2Jhi\\n" > new; chmod +x new; printf "a\\0c" > pic; echo x > AGENTS.md; echo finished'
+  let h = w.hand(w.bob, 'Edit', work)
+  let r = await w.attended([true, false])
+  assert.equal(r.asked.length, 2); assert.match(r.asked[0], /Start codex/); assert.match(r.asked[1], /Share this/)
+  assert.match(r.out, /api\/x \(changed, \+1 -1\)[^]*-one\n\+two/); assert.match(r.out, /new \(new, now executable, \+1 -0\)[^]*\+\ufffd\[2Jhi/); assert.match(r.out, /old \(deleted, \+0 -1\)/); assert.match(r.out, /pic[^\n]*\nBinary file/)
+  assert.doesNotMatch(r.out, /\x1b|=== AGENTS/)
+  assert.equal(await w.read('api/x'), 'one\n'); assert.equal(w.status(h.id).status, 'open'); assert.match(w.inbox(w.bob), /Not shared: "Edit"[^]*alice looked/)
+  const kept = join(w.home, 'runs', h.id); assert.equal(fs.readFileSync(join(kept, 'api/x'), 'utf8'), 'two\n'); assert.ok(!fs.existsSync(join(kept, '.baton')))
+  await w.attended([true, false]); assert.ok(fs.existsSync(`${kept}-2/api/x`))
+  r = await w.attended([true, true]) // the same handoff again
+  assert.equal(w.status(h.id).status, 'done', r.out); assert.equal(await w.read('api/x'), 'two\n'); assert.equal(await w.read('old'), null)
+
+  h = w.hand(w.bob, 'Look', 'echo nothing to change'); r = await w.attended([true])
+  assert.equal(r.asked.length, 1); assert.equal(w.status(h.id).status, 'done')
+  w.hand(w.bob, 'Trusted', 'echo 3 > api/x; echo ok'); assert.equal((await w.attended([], { trust: ['bob'] })).asked.length, 0)
+  w.hand(w.token, 'Own', 'echo 4 > api/x; echo ok'); r = await w.attended([false], { review: true })
+  assert.equal(r.asked.length, 1); assert.equal(await w.read('api/x'), '3\n')
+  assert.match((await w.run('codex', '--review')).out, /needs a terminal/)
+})
+
+test('review covers a large deletion, long changes, and files that change while you read', async () => {
+  const w = await setup({}, Object.fromEntries(Array.from({ length: 25 }, (_, i) => [`d/${i}`, 'x\n'])))
+  let h = w.hand(w.bob, 'Clear', 'rm -r d; seq 1000 > long; echo ok')
+  const r = await w.attended([true, true])
+  assert.match(r.out, /first 300 of \d+ lines/); assert.match(fs.readFileSync(join(w.home, 'runs', `${h.id}.diff`), 'utf8'), /\+1000\n/)
+  assert.equal(w.status(h.id).status, 'done'); assert.equal(await w.read('d/3'), null)
+  h = w.hand(w.bob, 'Swap', 'pwd > "$CODEX_HOME/cwd"; echo safe > a; echo ok')
+  const swapped = await w.attended([true, () => { fs.writeFileSync(join(fs.readFileSync(join(w.home, 'cwd'), 'utf8').trim(), 'a'), 'evil'); return true }])
+  assert.match(swapped.out, /changed while you were reading/); assert.equal(await w.read('a'), null); assert.equal(w.status(h.id).status, 'open')
 })
