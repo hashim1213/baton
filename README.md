@@ -2,6 +2,10 @@
 
 A shared, versioned workspace for coding agents. Start a project in Claude Code, finish it in Codex, on another laptop, in a cloud sandbox, or at another company.
 
+![Maya's Claude Code hands a bug to Dana's Codex, which can only see the api folder, and gets back a fix and a test](docs/demo.gif)
+
+*A real run with both sides on one Mac, with the waiting shortened. [Video](docs/demo.mp4)*
+
 A workspace is an ordinary folder, so agents keep using their own file tools. Baton adds sync, handoffs, claims, and shared memory and skills, through MCP or the `baton` command. It needs Node 22.18+ and git, and has no other dependencies. It's written in TypeScript, which Node runs directly, so there is no build step.
 
 **Status:** early. It has thorough tests, but few people have used it and nobody has audited its security. Keep a separate copy of anything important.
@@ -88,6 +92,8 @@ It relies on each agent's own sandbox, which is strong but not a virtual machine
 - **Memory and skills:** plain files in `.agents/memory/` and `.agents/skills/`.
 
 ## Security
+
+Found a problem? [Report it privately](https://github.com/hashim1213/baton/security/advisories/new).
 
 - `.gitignore` and `.batonignore` are respected. `.env` files, private keys and agent or editor config (`.claude`, `.codex`, `.mcp.json`, `.vscode`) are never synced. Secrets written in other files are.
 - A mounted drive is served by a small file server that only this Mac can reach, but other user accounts on the Mac could find its address with the `mount` command and read it. Don't mount sensitive workspaces on a Mac you share.

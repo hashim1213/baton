@@ -57,7 +57,7 @@ for (const agent of ['claude', 'codex']) test(`${agent} does a handoff, and the 
   assert.equal(code, 0, out); assert.match(out, /Pushed 1: api\/x/)
   assert.equal(await w.read('api/x'), 'two\n'); assert.equal(w.status(h.id).status, 'done')
   assert.match(w.status(h.id).taken_by!, new RegExp(`^alice/${agent}.*-run-`))
-  const message = w.inbox(w.token)
+  const message = store.call(w.token, 'cli', 'inbox').map(m => m.body).join() // any of the sender's agents can get it, not only the one that handed off
   assert.match(message, /Done: "Bump"[^]*Bumped \[removed\][^]*Changed: api\/x/); assert.match(message, /AGENTS\.md api secret/); assert.doesNotMatch(message, /\.baton|config\.json/)
   assert.doesNotMatch(fs.readFileSync(join(w.home, 'env'), 'utf8'), /BATON_/)
   assert.deepEqual(fs.readdirSync(join(w.home, 'runs')), [`${h.id}.log`])

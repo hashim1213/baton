@@ -197,8 +197,8 @@ export async function runAgent(ws: Workspace, name: string, { trust = [], bring 
   }
 
   async function tell(h: Handoff, message: string) {
-    const text = redact(message), send = (to: string) => ws.hub('send', { to, message: text, about: h.id })
-    try { await send(h.sender).catch(() => send(h.sender.split('/')[0])) } catch (error) { console.log(`Couldn't message ${printable(h.sender)}: ${errorMessage(error)}`) }
+    // To the person, not the session that handed off: that one has often ended by now.
+    try { await ws.hub('send', { to: h.sender.split('/')[0], message: redact(message), about: h.id }) } catch (error) { console.log(`Couldn't message ${printable(h.sender)}: ${errorMessage(error)}`) }
   }
 
   async function work(h: Handoff) {
