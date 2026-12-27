@@ -6,7 +6,7 @@ import { EventEmitter } from 'node:events'
 import * as fs from 'node:fs'
 import { dirname, join } from 'node:path'
 import { CHUNK, contentHash, sha256 } from './content.ts'
-import { isSyncable, isInstruction, inScope, overlaps, cleanDir } from './paths.ts'
+import { isSyncable, isInstruction, inScope, overlaps, overlap, cleanDir } from './paths.ts'
 import type { Activity, Change, ChatEntry, Claim, Context, FileEntry, Handoff, HiddenClaim, Message, Role, Scope, Version } from './types.ts'
 
 export const MAX_FILE = 20 * 1024 ** 3
@@ -206,7 +206,7 @@ export class Store {
     const prepared = changes.map(({ path, base, content, executable, size, chunks, reuse, copy }): Prepared => {
       if (!isSyncable(path)) throw new HubError(`This path can't be shared: ${path}`)
       if (!inScope(path, ctx.scope)) throw new HubError(`Outside your access: ${path}`, 403)
-      if (isInstruction(path) && !ctx.instructions) throw new HubError(`Only the owner can change agent instructions: ${path}`, 403)
+      if (isInstruction(path) && !ctx.instructions) throw new HubError(`Only the owner can change agent instructions and ignore files: ${path}`, 403)
       const done = (size: number, chunks: string[]) => ({ path, base, size, chunks, id: contentHash(size, chunks) + (executable ? 'x' : '') })
       if (copy) { const c = this.version(ctx, copy.path, copy.version); return done(c.size, c.chunks) }
       if (chunks) return done(size!, this.checkChunks(ctx, path, size, chunks, reuse))
@@ -374,6 +374,24 @@ export class Store {
       return this.findHandoff(ctx, id)
     })
   }
+  /** Makes an unfinished handoff available again. */
+  putBack(ctx: Context, { id }: { id: string }) {
+    return this.tx(() => {
+      const h = this.findHandoff(ctx, id)
+      if (h.status !== 'taken' || h.taken_by !== ctx.actor) throw new HubError(`Handoff ${id} isn't yours to put back`, 409)
+      this.run("UPDATE handoffs SET status = 'open', taken_by = NULL, updated = ? WHERE id = ?", Date.now(), id)
+      this.event(ctx, 'put back', null, `${id}: ${h.title}`)
+      return this.findHandoff(ctx, id)
+    })
+  }
+  /** What the sender and the caller can both reach right now. An agent started by a handoff gets only this,
+   *  so nobody can use someone else's agent to get at files they can't see or change themselves. */
+  senderAccess(ctx: Context, { id }: { id: string }): { scope: Scope; write: boolean } {
+    const sender = this.findHandoff(ctx, id).sender.split('/')[0]
+    const m = this.get<MemberRow>('SELECT role, scope FROM members WHERE ws = ? AND name = ?', ctx.ws, sender)
+    if (!m) throw new HubError(`${sender} no longer has access to this workspace`, 403)
+    return { scope: overlap(parseScope(m.scope), ctx.scope), write: m.role !== 'reader' && ctx.role !== 'reader' }
+  }
 
   // --- chat history attached to a handoff ----------------------------------
 
@@ -481,7 +499,7 @@ export class Store {
 const OPS = {
   whoami: 'read', changes: 'read', stat: 'read', readChunk: 'read', watch: 'read', history: 'read', claims: 'read', handoffs: 'read', activity: 'read',
   chat: 'read', inbox: 'read', agents: 'read', send: 'write', removeChat: 'write',
-  commit: 'write', putChunk: 'write', claim: 'write', release: 'write', handoff: 'write', pickup: 'write', complete: 'write',
+  commit: 'write', putChunk: 'write', claim: 'write', release: 'write', handoff: 'write', pickup: 'write', complete: 'write', putBack: 'write', senderAccess: 'read',
   invite: 'owner', revoke: 'owner', members: 'owner',
 } satisfies Record<string, 'read' | 'write' | 'owner'>
 

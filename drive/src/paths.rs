@@ -8,7 +8,7 @@ const ENV_TEMPLATES: &[&str] = &[".env.example", ".env.sample", ".env.template"]
 const KEY_FILES: &[&str] = &[".pem", ".key", ".p12", ".pfx", ".jks", ".keystore"];
 const INSTRUCTIONS: &[&str] = &[
     "agents.md", "agents.override.md", "claude.md", "claude.local.md", "gemini.md", "skill.md",
-    "copilot-instructions.md", ".cursorrules", ".windsurfrules",
+    "copilot-instructions.md", ".cursorrules", ".windsurfrules", ".gitignore", ".batonignore",
 ];
 
 /// False for paths that stay on this machine.

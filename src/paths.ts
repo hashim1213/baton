@@ -19,7 +19,8 @@ export function isSyncable(path: unknown): path is string {
 
 // Files that tell agents what to do. A guest who could edit these could steer everyone else's agents,
 // so only the owner, or members invited with --instructions, may change them. Memory is treated as data and stays open.
-const INSTRUCTION_NAMES = new Set(['agents.md', 'agents.override.md', 'claude.md', 'claude.local.md', 'gemini.md', 'skill.md', 'copilot-instructions.md', '.cursorrules', '.windsurfrules'])
+const INSTRUCTION_NAMES = new Set(['agents.md', 'agents.override.md', 'claude.md', 'claude.local.md', 'gemini.md', 'skill.md', 'copilot-instructions.md', '.cursorrules', '.windsurfrules',
+  '.gitignore', '.batonignore']) // these decide what everyone shares: loosening them would leak files from other people's machines
 export function isInstruction(path: string) {
   const parts = path.toLowerCase().split('/')
   if (INSTRUCTION_NAMES.has(parts.at(-1)!) || parts.includes('.github')) return true
@@ -31,6 +32,9 @@ export const within = (path: string, dir: string) => dir === '.' || path === dir
 export const overlaps = (a: string, b: string) => within(a, b) || within(b, a)
 /** scope null = whole workspace; otherwise a list of files/directories. */
 export const inScope = (path: string, scope: Scope) => !scope || scope.some(dir => within(path, dir))
+/** The part two scopes have in common. */
+export const overlap = (a: Scope, b: Scope): Scope => !a ? b : !b ? a
+  : [...new Set([...a.filter(p => inScope(p, b)), ...b.filter(p => inScope(p, a))])]
 
 export function cleanDir(input: string) {
   const path = String(input).trim().replace(/^(\.\/)+/, '').replace(/\/+$/, '') || '.'

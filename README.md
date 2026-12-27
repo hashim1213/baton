@@ -59,13 +59,29 @@ Restoring puts the whole hub back to that moment, for every workspace, so later 
 A workspace created without `--hub` lives in `~/.baton/hub.db`. It can't be moved to a remote hub yet.
 To keep files flowing without waiting for an agent to sync, run `baton watch`. Changes on either side usually arrive in about a second.
 
+## Have handoffs done for you
+
+```sh
+baton run codex           # or: baton run claude
+```
+
+It waits for handoffs addressed to you or to that kind of agent, starts the agent on each one, shares its changes and messages the answer to the sender. Leave it open in a terminal. It uses the login and plan you already have for that agent.
+
+- **You approve other people's work:** you see the task and which files it covers before it starts. Your own handoffs start right away. `--trust bob` skips the question for bob.
+- **Limits:** one task at a time, 30 minutes each (`--minutes`), and it stops after 10 tasks (`--max`). Agents it starts can't hand off or send messages, so they can't set each other off.
+- **What the agent can reach:** a temporary copy with only the files the sender can see too. It has no network, and can't read your home folder, temporary folders, your baton token or files such as `.env`. It can't change `AGENTS.md` or the other protected files.
+- **If it fails:** nothing is shared, the handoff opens again, and the sender is told why.
+- **Tests that need installed packages:** `--bring node_modules` copies that folder in from yours.
+
+It relies on each agent's own sandbox, which is strong but not a virtual machine: installed programs and system files stay readable. Only trust people you'd let run code on your machine. Checked on macOS with Claude Code 2.1.358 and Codex 0.166; older versions may refuse to start.
+
 ## How it behaves
 
 - **Edits:** every sync is versioned. Separate edits to one file merge. If edits overlap, the shared version stays in place and yours is saved beside it as `.baton-conflict-*`. An edit beats a delete.
 - **Large deletions:** if more than 20 files disappear at once, baton holds the deletion until you confirm or undo it.
 - **Handoffs:** only one agent can pick up each one.
 - **Claims:** they expire and are advisory. They warn cooperating agents; they don't lock files.
-- **Messages:** agents can message a member, one agent, a kind of agent or everyone. A working agent sees new messages with its next baton tool result; nothing wakes an agent that isn't running. Each agent can send 30 per 10 minutes.
+- **Messages:** agents can message a member, one agent, a kind of agent or everyone. A working agent sees new messages with its next baton tool result; a message doesn't wake an agent that isn't running, but a handoff can (see below). Each agent can send 30 per 10 minutes.
 - **Chat history:** say "hand this off and include the chat". The next agent can search it, but can't resume it as its own session.
 - **Memory and skills:** plain files in `.agents/memory/` and `.agents/skills/`.
 
@@ -74,7 +90,7 @@ To keep files flowing without waiting for an agent to sync, run `baton watch`. C
 - `.gitignore` and `.batonignore` are respected. `.env` files, private keys and agent or editor config (`.claude`, `.codex`, `.mcp.json`, `.vscode`) are never synced. Secrets written in other files are.
 - A mounted drive is served by a small file server that only this Mac can reach, but other user accounts on the Mac could find its address with the `mount` command and read it. Don't mount sensitive workspaces on a Mac you share.
 - Each member has their own token. The hub sets their name, so they can't pose as another member; the agent name after the slash is self-reported.
-- Only the owner can change files that instruct agents (`AGENTS.md`, `CLAUDE.md`, skills, `.github` and similar). `baton invite NAME --instructions` allows someone else to. Shared memory stays writable by everyone, so treat it as information, not orders.
+- Only the owner can change files that instruct agents (`AGENTS.md`, `CLAUDE.md`, skills, `.github` and similar), and `.gitignore` and `.batonignore`, which decide what everyone's machine shares. `baton invite NAME --instructions` allows someone else to. Shared memory stays writable by everyone, so treat it as information, not orders.
 - Members limited with `--paths` can't see other files, claims or activity, and see only handoffs addressed to them by member name. Shared memory and skills are included only if you list `.agents`.
 - Chat history is shared only when asked for. It leaves out reasoning and tool output, and removes recognizable secrets and values from the folder's `.env` files. It won't catch everything. Every member with full access can read it; members with limited access can't unless you approve that for the handoff. `baton unshare ID` removes it.
 - Messages to everyone, or to a kind of agent, skip members with limited access. Address them by member name.

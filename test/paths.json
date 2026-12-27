@@ -1,6 +1,6 @@
 {
   "syncable": ["a", "src/app.js", ".env.example", ".gitignore", "a b/c", ".agents/memory/x.md", "env", "nfs.txt"],
   "blocked": ["", "../x", "/etc/x", "a/../b", "a//b", "a/", "a\\b", ".git/config", ".GIT/config", "x/.git", ".git./x", "a:b", ".claude/settings.json", ".codex/config.toml", "sub/.mcp.json", ".env", ".env.local", "k/server.PEM", "id_rsa", "node_modules/x", ".DS_Store", "a/._x", ".nfs.123", "f.baton-conflict-ab12", "x "],
-  "instruction": ["AGENTS.md", "sub/claude.MD", ".agents/x", ".agents/memory", ".agents/skills/a/SKILL.md", ".github/workflows/ci.yml", ".cursorrules"],
+  "instruction": ["AGENTS.md", "sub/.gitignore", ".batonignore", "sub/claude.MD", ".agents/x", ".agents/memory", ".agents/skills/a/SKILL.md", ".github/workflows/ci.yml", ".cursorrules"],
   "ordinary": ["README.md", ".agents/memory/x.md", "sub/.agents/memory/y.md", "github/x"]
 }

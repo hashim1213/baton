@@ -12,6 +12,7 @@ import { actions, run, describeSync, type ActionArgs } from './actions.ts'
 import { createHub } from './server.ts'
 import { serveMcp } from './mcp.ts'
 import { setup } from './setup.ts'
+import { runAgent } from './run.ts'
 import { findDrive, listDrives, mount, runDrive, unmount } from './mount.ts'
 import { errorMessage } from './types.ts'
 
@@ -20,7 +21,7 @@ const HELP = `baton: a shared workspace that any agent can pick up
 Set up
   baton init [--name N] [--hub URL]     Share this folder (local hub by default; a remote hub needs BATON_ADMIN_TOKEN)
   baton invite NAME [--paths a,b] [--read-only] [--instructions] [--url URL]
-                                        --instructions lets them change AGENTS.md, skills and similar
+                                        --instructions lets them change AGENTS.md, skills, .gitignore and similar
   baton join INVITE [folder]            Join from another machine or company
   baton members | revoke NAME
   baton serve [--port 7777] [--host 127.0.0.1]
@@ -39,6 +40,10 @@ Work
   baton unshare ID                      Remove it
   baton pickup [ID] [--force]
   baton complete ID --result "..."
+  baton run claude|codex                Wait for handoffs, start that agent on each, and send back the result
+                [--trust NAME,NAME]     Whose handoffs start without asking you (yours always do)
+                [--bring node_modules]  Local files the agent needs that aren't shared
+                [--minutes 30] [--max 10] [--model NAME] [--once]
   baton claim PATH... [--note "..."] [--minutes 30]
   baton release [PATH...]
   baton remember TITLE --content "..."
@@ -54,7 +59,7 @@ const string = { type: 'string' } as const, boolean = { type: 'boolean' } as con
 const { values: o, positionals: [cmd, ...rest] } = parseArgs({
   allowPositionals: true,
   options: { name: string, hub: string, url: string, paths: string, 'read-only': boolean, port: string, host: string, next: string, done: string, notes: string,
-    to: string, force: boolean, result: string, note: string, minutes: string, content: string, root: string, 'with-chat': boolean, instructions: boolean, 'confirm-deletes': string, 'undo-deletes': boolean, 'chat-for-limited': boolean, from: string, about: string, 'reply-to': string, recent: boolean, seconds: string, help: { type: 'boolean', short: 'h' } },
+    to: string, force: boolean, result: string, note: string, minutes: string, content: string, root: string, 'with-chat': boolean, instructions: boolean, 'confirm-deletes': string, 'undo-deletes': boolean, 'chat-for-limited': boolean, from: string, about: string, 'reply-to': string, recent: boolean, seconds: string, trust: string, bring: string, model: string, max: string, once: boolean, help: { type: 'boolean', short: 'h' } },
 })
 const open = () => new Workspace(o.root ?? findRoot())
 const number = (value: string | undefined) => value ? Number(value) : undefined
@@ -182,6 +187,11 @@ const commands: Record<string, () => unknown> = {
     console.log('Keeping this folder in sync. Ctrl-C to stop.')
     await sync()
     await ws.follow(sync)
+  },
+
+  async run() {
+    const list = (text?: string) => text?.split(',').map(s => s.trim()).filter(Boolean)
+    await runAgent(open(), need(rest[0], 'agent (claude or codex)'), { trust: list(o.trust), bring: list(o.bring), model: o.model, minutes: number(o.minutes), max: number(o.max), once: o.once })
   },
 
   async unshare() {

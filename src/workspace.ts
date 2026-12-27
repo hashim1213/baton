@@ -8,7 +8,7 @@ import { CHUNK, contentHash, hashFile, sha256 } from './content.ts'
 import { Store, HubError, type Args, type CommitResult, type Hub, type Op, type Result } from './store.ts'
 import { errorCode, errorMessage, type Change, type FileEntry, type Scope, type SyncReport } from './types.ts'
 import { askDrive, isRunning, readStatus } from './mount.ts'
-import { isSyncable, isInstruction, inScope } from './paths.ts'
+import { isSyncable, isInstruction, inScope, overlap } from './paths.ts'
 
 const BATCH_BYTES = 8 * 1024 * 1024, BATCH_FILES = 500, HOLD_DELETES_OVER = 20
 export const MAX_SYNC_FILE = 2 * 1024 ** 3 // larger files belong on a mounted drive, which doesn't copy them
@@ -78,6 +78,8 @@ export class Workspace {
   config: Config
   agent!: string // set by setAgent
   hub!: Hub
+  /** Narrows a sync to less than this member may do. Set while an agent works for someone else (run.ts). */
+  limit?: { scope: Scope; write: boolean }
 
   static create(root: string, config: Config) {
     const dir = join(root, '.baton')
@@ -229,11 +231,12 @@ export class Workspace {
     return this.locked(async () => {
       const report: SyncReport = { pulled: [], pushed: [], merged: [], conflicts: [], skipped: [], held: [], readOnly: false }
       const state = this.loadState()
-      const { role, scope, instructions } = await this.hub('whoami')
+      const me = await this.hub('whoami'), { limit } = this
+      const scope = limit ? overlap(me.scope, limit.scope) : me.scope, instructions = me.instructions && !limit
       try {
         for (let attempt = 0; attempt < 6; attempt++) {
           await this.pull(state, scope, report)
-          if (role === 'reader') { report.readOnly = true; break }
+          if (me.role === 'reader' || limit?.write === false) { report.readOnly = true; break }
           if (await this.push(state, { scope, instructions, confirmDeletes, undoDeletes }, report)) break
           if (attempt === 5) throw new Error('Files kept changing on the hub during sync; try again')
         }
@@ -265,7 +268,7 @@ export class Workspace {
   private async pull(state: State, scope: Scope, report: SyncReport) {
     const { seq, files } = await this.hub('changes', { since: state.seq })
     const { local } = this.scan(state, scope)
-    const todo = files.filter(f => isSyncable(f.path))
+    const todo = files.filter(f => isSyncable(f.path) && inScope(f.path, scope))
     let failed = false
     const worker = async () => {
       for (let f; (f = todo.pop());) {
@@ -331,7 +334,7 @@ export class Workspace {
 
     if (!instructions) {
       for (const p of paths.filter(isInstruction)) {
-        const line = `${p} (only the owner can change agent instructions; your version stays on this machine)`
+        const line = `${p} (only the owner can change agent instructions and ignore files; your version stays on this machine)`
         if (!report.skipped.includes(line)) report.skipped.push(line)
       }
       paths = paths.filter(p => !isInstruction(p))
