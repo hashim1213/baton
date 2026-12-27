@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import * as fs from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import type { Server } from 'node:http'
@@ -365,4 +365,12 @@ test('path rules match the shared cases', () => {
   const cases = JSON.parse(fs.readFileSync(new URL('./paths.json', import.meta.url), 'utf8'))
   for (const [key, check, want] of [['syncable', isSyncable, true], ['blocked', isSyncable, false], ['instruction', isInstruction, true], ['ordinary', isInstruction, false]] as const)
     for (const p of cases[key]) assert.equal(check(p), want, `${key}: ${p}`)
+})
+
+test('init refuses to share a whole home folder', () => {
+  const home = join(tmp, 'users/me'); fs.mkdirSync(home, { recursive: true })
+  for (const cwd of [home, join(tmp, 'users')]) {
+    const r = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('../src/cli.ts', import.meta.url)), 'init'], { cwd, encoding: 'utf8', env: { ...process.env, HOME: home, BATON_HOME: join(tmp, 'h') } })
+    assert.equal(r.status, 1); assert.match(r.stderr, /whole home folder/); assert.ok(!fs.existsSync(join(cwd, '.baton')))
+  }
 })

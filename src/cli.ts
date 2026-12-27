@@ -2,7 +2,7 @@
 import * as fs from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import type { AddressInfo } from 'node:net'
-import { basename, resolve } from 'node:path'
+import { basename, relative, resolve } from 'node:path'
 import { homedir, userInfo } from 'node:os'
 import { parseArgs } from 'node:util'
 import { sha256 } from './content.ts'
@@ -86,6 +86,7 @@ const commands: Record<string, () => unknown> = {
   async init() {
     const root = process.cwd()
     if (fs.existsSync('.baton/config.json')) throw new Error('This folder is already a workspace')
+    if (!relative(fs.realpathSync(homedir()), fs.realpathSync(root)).replace(/\.\.(\/|$)/g, '')) throw new Error('This would share your whole home folder. Go to a project folder first.')
     const name = o.name ?? basename(root), owner = memberName()
     let hub = 'local', created: { token: string }
     if (o.hub) {
